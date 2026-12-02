@@ -451,6 +451,9 @@ func resolveSourceRef(d source.SourceDir) state.SourceRef {
 	if d.Lock != nil {
 		ref.Resolved, ref.CatalogVersion = d.Lock.Resolved, d.Lock.CatalogVersion
 	}
+	if d.HasAuth {
+		ref.Origin = "" // ADR 0006, Р7: адрес источника с ключом или базой не уходит дальше
+	}
 	return ref
 }
 

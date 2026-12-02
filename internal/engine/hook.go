@@ -60,6 +60,10 @@ func (e *Engine) RunHook(ctx context.Context, in Installed, hook manifest.HookNa
 			secrets = append(secrets, v)
 		}
 	}
+	// The key of the extension's source (ADR 0006, Р6) is masked like a secret.
+	if env.SourceToken != "" {
+		secrets = append(secrets, env.SourceToken)
+	}
 	if err := os.MkdirAll(e.L.StateDir(name), 0o755); err != nil {
 		return runner.Failed, cerr.Wrap(err, cerr.ExitState, cerr.CodeIOWrite, "%s: каталог состояния", name)
 	}

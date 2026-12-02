@@ -481,6 +481,8 @@ func installRepin(j installJob, o installOpts) (state.Record, bool) {
 }
 
 // installSourceRef is the registry form of the source an entry came from.
+// A source with a base or a key (auth.d) leaves no address: origin is empty,
+// the name and resolved stay (ADR 0006, Р7).
 func installSourceRef(d source.SourceDir) state.SourceRef {
 	ref := state.SourceRef{Name: d.Source.Name, Type: d.Source.Type, Origin: d.Source.URL}
 	if d.Source.Type == source.TypePath {
@@ -489,7 +491,34 @@ func installSourceRef(d source.SourceDir) state.SourceRef {
 	if d.Lock != nil {
 		ref.Origin, ref.Resolved, ref.CatalogVersion = d.Lock.Origin, d.Lock.Resolved, d.Lock.CatalogVersion
 	}
+	if d.HasAuth {
+		ref.Origin = ""
+	}
 	return ref
+}
+
+// installSourceEnv gives the install or upgrade hook the source of the
+// entry (ADR 0006, Р6): CREAM_SOURCE_NAME and CREAM_SOURCE_DIST when the
+// source has a base or a key, CREAM_SOURCE_TOKEN when the key can be read
+// now. A missing or bad key file is a warning (source.auth_missing,
+// source.auth_invalid) — the hook runs without the key and decides; an
+// unsafe auth.d refuses the operation (77 perm.auth).
+func (e *Engine) installSourceEnv(env *runner.EnvInput, d source.SourceDir) error {
+	if !d.HasAuth {
+		return nil
+	}
+	a, err := source.LoadAuth(e.L.Sources(), d.Source.Name, e.L.NeedsRoot())
+	if err != nil || a.IsZero() {
+		return err
+	}
+	env.SourceName, env.SourceDist = d.Source.Name, a.Dist
+	k, err := a.Key()
+	if err != nil {
+		e.warn(cerr.CodeOf(err), "источник %s: %v — хук без ключа", d.Source.Name, err)
+		return nil
+	}
+	env.SourceToken = k
+	return nil
 }
 
 // installCandidate is one extension that could satisfy a missing
@@ -605,6 +634,12 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 	if err != nil {
 		return nil, err
 	}
+	// The source's base and key for the hook (Р6) — before the tree: an
+	// unsafe auth.d refuses the operation with nothing changed.
+	var srcEnv runner.EnvInput
+	if err := e.installSourceEnv(&srcEnv, j.entry.Source); err != nil {
+		return nil, err
+	}
 	// Parameters are checked before the tree and written after files (§6.5,
 	// steps 3–4): a refusal of files (67) leaves the domain untouched.
 	if len(j.changes) > 0 {
@@ -645,7 +680,8 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 		rec.Held = j.prev.Record.Held
 		rec.SecretsRev = j.prev.Record.SecretsRev
 	}
-	hook, env := manifest.HookInstall, runner.EnvInput{Phase: j.phase, Build: buildEnv}
+	hook, env := manifest.HookInstall, runner.EnvInput{Phase: j.phase, Build: buildEnv,
+		SourceName: srcEnv.SourceName, SourceDist: srcEnv.SourceDist, SourceToken: srcEnv.SourceToken}
 	if upgrade {
 		env.PrevVersion = from
 		if hasHook(m, manifest.HookUpgrade) {

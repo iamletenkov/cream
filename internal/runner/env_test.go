@@ -218,3 +218,33 @@ func TestBuildEnvOpenWrt(t *testing.T) {
 		t.Errorf("deb env: %v", got)
 	}
 }
+
+// Р6 (ADR 0006): имя, база и ключ источника — после CREAM_*-переменных
+// операции, пустые не передаются; ключ домена их не переопределяет.
+func TestBuildEnvSource(t *testing.T) {
+	t.Parallel()
+	in := EnvInput{Phase: "live", Ext: "teleport", ExtVersion: "5.0.0", SourceName: "stvor",
+		SourceDist: "https://portal.example/dist", SourceToken: "hunter2-dist",
+		Values: map[string]string{"CREAM_SOURCE_TOKEN": "domain"}}
+	got := BuildEnv(in)
+	for _, want := range []string{"CREAM_SOURCE_NAME=stvor", "CREAM_SOURCE_DIST=https://portal.example/dist",
+		"CREAM_SOURCE_TOKEN=hunter2-dist"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("нет %s в %v", want, got)
+		}
+	}
+	if slices.Contains(got, "CREAM_SOURCE_TOKEN=domain") {
+		t.Errorf("ключ домена переопределил CREAM_SOURCE_TOKEN: %v", got)
+	}
+	in.SourceToken, in.SourceDist = "", ""
+	for _, kv := range BuildEnv(in) {
+		if strings.HasPrefix(kv, "CREAM_SOURCE_DIST=") || kv == "CREAM_SOURCE_TOKEN=" {
+			t.Errorf("пустая переменная источника: %s", kv)
+		}
+	}
+	for _, kv := range BuildEnv(fullInput()) {
+		if strings.HasPrefix(kv, "CREAM_SOURCE_") {
+			t.Errorf("без источника: %s", kv)
+		}
+	}
+}
