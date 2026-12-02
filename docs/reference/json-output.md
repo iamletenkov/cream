@@ -38,7 +38,7 @@ JSON-объект; сообщения cream и вывод хуков уходя�
 | Команда | `result` | Пример |
 |---|---|---|
 | `version` | `{version, contract}` | [version.json](../../internal/cli/testdata/golden/version.json) |
-| `source add` | `{source: {name, type, url\|path, sha256, synced, lock}, changed}` | [source-add-sync.json](../../internal/cli/testdata/golden/source-add-sync.json) |
+| `source add` | `{source: {name, type, url\|path, sha256, dist?, auth?, synced, lock}, changed, position}`; `position` — место в `sources.yaml` с 1 (1 — наивысший приоритет); `dist` — база раздачи, `auth` — вид ключа `file:<путь>`, `stored` или `unreadable`, никогда не значение | [source-add-sync.json](../../internal/cli/testdata/golden/source-add-sync.json) |
 | `source list` | `{sources: [<source>…]}` в порядке приоритета | [source-list.json](../../internal/cli/testdata/golden/source-list.json) |
 | `source show` | `{source: <source>}` | [source-show.json](../../internal/cli/testdata/golden/source-show.json) |
 | `source remove` | `{name, removed}` | [source-remove.json](../../internal/cli/testdata/golden/source-remove.json) |
@@ -78,6 +78,12 @@ JSON-объект; сообщения cream и вывод хуков уходя�
  "summary": {"upgraded": 1, "unchanged": 0, "skipped": 1, "failed": 0, "exit_code": 68}}
 ```
 
+- `from_source` и `source` у пункта плана — источник записи реестра и источник,
+  откуда придёт версия ([ADR 0006](../adr/0006-upgrade-across-sources.md)); при
+  смене источника текстовый план показывает `core → stvor`.
+- В записи реестра `source.pinned: true` — расширение привязано к источнику
+  (`install источник/имя`, `--source`); поле отсутствует у записей cream ≤ 1.5 и
+  установок по имени. У источника с базой или ключом `source.origin` пуст.
 - `plan` — в порядке обновления (поставщики раньше потребителей), затем расширения,
   которым нечего делать. `to` — версия в источнике (для `held` и не найденных —
   установленная).

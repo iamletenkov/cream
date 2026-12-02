@@ -61,11 +61,35 @@ sudo cream upgrade --all
 `source.shadowed`. Явная ссылка `dev/hello` берёт расширение из конкретного
 источника, а `--source dev` ограничивает поиск одним источником.
 
+Тот же порядок решает и `cream upgrade`: расширение без привязки обновляется из
+первого источника, где оно есть ([обновить расширения](upgrade-extensions.md)).
+Источник, который должен быть главнее остальных (каталог портала), ставится первым:
+
+```bash
+sudo cream source add stvor --first --archive "$URL" --sha256 "$SUM" --sync
+```
+
 ```bash
 cream source list                 # источники в порядке приоритета
 cream source show core            # что синхронизировано: sha256, версия каталога, время
 sudo cream source remove dev      # удалить источник вместе с кешем
 ```
+
+## Закрытая раздача: ключ и база
+
+Если архив каталога отдаётся только с ключом, ключ передаётся файлом или stdin —
+никогда аргументом:
+
+```bash
+sudo cream source add stvor --first --archive "$DIST/cream-extensions/v$CV/cream-extensions-$CV.tar.gz" \
+  --sha256 "$SUM" --dist "$DIST" --auth-file /run/secrets/stvor-dist --sync
+```
+
+База (`--dist`) и ключ хранятся в `/etc/cream/auth.d/stvor.yaml` (0600), а не в
+`sources.yaml`; файл ключа читается при каждой https-загрузке, так что его можно
+держать на `tmpfs`. Хуки `install`/`upgrade` расширений из этого источника получают
+`CREAM_SOURCE_DIST` и `CREAM_SOURCE_TOKEN`. В реестре у таких расширений нет адреса
+источника; `sudo cream source remove stvor` убирает и `auth.d`.
 
 ## Без root
 

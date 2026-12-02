@@ -35,8 +35,9 @@ cream <команда> [аргументы…] [флаги]
 ## Источники
 
 ```
-cream source add <name> --archive <https://…|file:///…> --sha256 <hex> [--replace] [--sync]
-cream source add <name> --path DIR [--replace] [--sync]
+cream source add <name> --archive <https://…|file:///…> --sha256 <hex> [--first] [--replace] [--sync]
+                 [--dist https://…] [--auth-file PATH | --auth-stdin]
+cream source add <name> --path DIR [--first] [--replace] [--sync] [--dist https://…] [--auth-file PATH | --auth-stdin]
 cream source remove <name>
 cream source list
 cream source show <name>
@@ -48,14 +49,30 @@ cream source sync [<name>…]
 | `--archive URL` | архив каталога `tar.gz`: только `https://` или `file:///` |
 | `--sha256 HEX` | sha256 архива, обязателен с `--archive` |
 | `--path DIR` | каталог на диске, абсолютный путь; копируется в кеш |
-| `--replace` | заменить источник с тем же именем и другими полями |
+| `--replace` | заменить источник с тем же именем и другими полями (место в списке сохраняется) |
 | `--sync` | сразу синхронизировать; при сбое запись не сохраняется |
+| `--first` | поставить источник первым — наивысший приоритет; существующий (те же поля или `--replace`) переносится наверх |
+| `--dist URL` | база раздачи источника: только `https://` с хостом, без учётных данных, запроса и фрагмента; её получают хуки (`CREAM_SOURCE_DIST`) |
+| `--auth-file PATH` | ключ источника — файл по абсолютному пути; читается при каждой https-загрузке (обычный файл, ≤ 4 КиБ, одна строка) |
+| `--auth-stdin` | ключ источника — одна строка со stdin; хранится значение. С `--auth-file` несовместим |
 
-`add` с теми же полями ничего не меняет. `sync` — единственная сетевая команда:
+`add` с теми же полями ничего не меняет. Порядок `sources.yaml` — приоритет
+поиска для `install` без источника и для `upgrade` ([ADR 0006](../adr/0006-upgrade-across-sources.md));
+`--first` меняет только порядок, схема файла прежняя.
+
+**Ключ и база** лежат не в `sources.yaml`, а в `auth.d/<name>.yaml` рядом с ним
+(`/etc/cream/auth.d/`): root, 0600, каталог 0700; права шире или ссылка — 77
+`perm.auth`. Ключа аргументом нет. Ключ уходит `Authorization: Bearer` только на
+https-хост запроса (схема, хост, порт); перенаправление на другой хост — без
+заголовка. `file://`- и `path`-источник ключ не читают; нет файла ключа при
+https-загрузке — 69 `source.auth_missing` с путём. `--replace` без `--dist` и
+`--auth-*` сохраняет прежние базу и ключ; другие база или ключ без `--replace` —
+65 `source.conflict`. `show`/`list` печатают базу и вид ключа (`file:<путь>`,
+`stored`, `unreadable` — файл есть, но не читается без root), не значение. `sync` — единственная сетевая команда:
 загрузка, сверка sha256 до распаковки, отказ на опасных архивах (абсолютные
 пути, `..`, ссылки наружу, устройства), проверка каталога и всех манифестов,
 атомарная подмена кеша. Битый каталог не заменяет прежний кеш.
-`remove` удаляет источник вместе с кешем. Флаги `--git`, `--ref`, `--commit`
+`remove` удаляет источник вместе с кешем и `auth.d/<name>.yaml`. Флаги `--git`, `--ref`, `--commit`
 зарезервированы (код 64 `usage.reserved`).
 
 ## Проверка и упаковка каталога
@@ -77,7 +94,7 @@ cream catalog pack DIR --out FILE
 
 ```
 cream install [--phase build|live] [--source S] [--with-deps] [--dry-run] [--reinstall] [--allow-downgrade] [--accept-risk] [--allow-skip] [--params-file F] <ref>… [KEY=VALUE…] [KEY=-]
-cream upgrade [--dry-run] [-y] [--accept-risk <ext>|all]… [--fail-fast] <ext>… | --all
+cream upgrade [--dry-run] [-y] [--accept-risk <ext>|all]… [--fail-fast] [--source S] <ext>… | --all
 cream hold <ext>…
 cream unhold <ext>…
 cream remove [--purge|--forget] [--force] <ext>
@@ -85,7 +102,7 @@ cream remove [--purge|--forget] [--force] <ext>
 
 | Флаг `install` | Смысл |
 |---|---|
-| `--source S` | искать ссылки без источника только в `S` |
+| `--source S` | искать ссылки без источника только в `S`; поставленное расширение привязывается к `S` (`source.pinned`) |
 | `--with-deps` | добрать недостающие `depends` из источника того расширения, которому они нужны |
 | `--dry-run` | проверить граф и назначения `files`, показать расширения в порядке установки (`planned`, `changed: false`); не создавать файлы и не запускать хуки; конфликт даёт тот же отказ 67, что обычная установка; с устаревшим `--from-dir` не применяется |
 | `--reinstall` | вызвать хук `install`, даже если ничего не изменилось |
@@ -124,8 +141,11 @@ cream remove [--purge|--forget] [--force] <ext>
   и каталог вместо собственного файла. Первый проход не создаёт даже lock-файлов;
   при конкурентном изменении между проходами могут появиться только служебные
   блокировки, данные расширений не записываются.
-- `upgrade` берёт новую версию из кеша того источника, откуда расширение
-  поставлено. Сначала строится план по каждому расширению — `upgrade`, `retry`,
+- `upgrade` ищет новую версию по приоритету источников ([ADR 0006](../adr/0006-upgrade-across-sources.md)):
+  привязанное расширение (поставлено как `источник/имя` или с `--source`) — только
+  в своём источнике; остальные — в первом по `sources.yaml` источнике, где
+  расширение есть; не новее поставленной — `up-to-date`, дальше не ищем. Источника
+  привязки нет — `up-to-date` с предупреждением `upgrade.source_gone`. Сначала строится план по каждому расширению — `upgrade`, `retry`,
   `up-to-date`, `held`, `skipped`, `blocked:<причина>` (`risk`, `platform`,
   `dependency`, `held`, `source`, `version`), — потом обновления идут в порядке
   зависимостей. Без новой версии — `up-to-date`: ни хука, ни проверок платформы и
@@ -140,6 +160,7 @@ cream remove [--purge|--forget] [--force] <ext>
 | `-y`, `--yes` | не спрашивать в терминале; риск не снимает |
 | `--accept-risk <ext>` | обновлять `<ext>` с `targets.live: confirm`; повторяется или через запятую; `all` — все |
 | `--fail-fast` | пропуск в плане — ничего не делать; первая ошибка — остальное `not_run` |
+| `--source S` | искать новую версию только в `S` и привязать к нему; только с именами (с `--all` — 64 `usage.args`) |
 
 - В терминале (stdin и stderr — tty) без `-y`, `--dry-run`, `--json` cream
   спрашивает y/N про каждое `targets.live: confirm` и про план; «нет» плану —
