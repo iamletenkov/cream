@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.0](https://github.com/iamletenkov/cream/compare/v1.5.0...v1.6.0) (2026-12-02)
+
+
+### Добавлено
+
+* **engine:** ключ и база источника хукам, адрес источника с ключом не в реестре ([e9b8db7](https://github.com/iamletenkov/cream/commit/e9b8db73f729e9d61290a7eaf4911835d3b080a8))
+* **source:** source add --first ставит источник первым ([f4cd8cb](https://github.com/iamletenkov/cream/commit/f4cd8cb250195d7f4e75ad85121b187504b6c69f))
+* **source:** ключ и база раздачи источника в auth.d, а не в sources.yaml ([2426708](https://github.com/iamletenkov/cream/commit/2426708a43ac21e63a68b26cbe8e9920bbfb3ee7))
+* **upgrade:** приоритет источников и привязка источник/имя ([c529c22](https://github.com/iamletenkov/cream/commit/c529c22b12e845e5e95733ffa906ea9c3d8da66c))
+* **upgrade:** приоритет источников, привязка источник/имя и ключ источника в auth.d ([5205562](https://github.com/iamletenkov/cream/commit/520556240c7fb1ea16c6afbeae3edab8b0c7e6cc))
+
+
+### Исправлено
+
+* **engine:** ключ источника хуку только при заданной базе раздачи ([f1a1f31](https://github.com/iamletenkov/cream/commit/f1a1f319a0ca33dbc5ca9591c5630755f1d8fb87))
+
 ## [1.5.0](https://github.com/iamletenkov/cream/compare/v1.4.0...v1.5.0) (2026-11-15)
 
 
