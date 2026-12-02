@@ -30,7 +30,7 @@ func (f *namesFlag) Set(v string) error {
 type upgradeFlags struct {
 	all, dryRun, yes, failFast bool
 	acceptRisk                 namesFlag
-	phase                      string
+	phase, source              string
 }
 
 // upgradeCommand is `cream upgrade` (§6.5): the plan first, then the
@@ -40,8 +40,8 @@ type upgradeFlags struct {
 func upgradeCommand() Command {
 	var f upgradeFlags
 	return Command{Name: "upgrade",
-		Usage: "upgrade [--phase build|live] [--dry-run] [-y] [--accept-risk <ext>|all]… [--fail-fast] <ext>… | --all" +
-			"  — обновление до версии в кеше источника: сначала план, потом действия",
+		Usage: "upgrade [--phase build|live] [--dry-run] [-y] [--accept-risk <ext>|all]… [--fail-fast] [--source S] <ext>… | --all" +
+			"  — обновление по приоритету источников (порядок sources.yaml): сначала план, потом действия",
 		Flags: func(fs *flag.FlagSet) {
 			fs.BoolVar(&f.all, "all", false, "обновить все установленные (закреплённые cream hold пропускаются)")
 			fs.BoolVar(&f.dryRun, "dry-run", false, "только показать план, ничего не менять")
@@ -49,6 +49,7 @@ func upgradeCommand() Command {
 			fs.BoolVar(&f.yes, "yes", false, "не спрашивать подтверждение в терминале")
 			fs.BoolVar(&f.failFast, "fail-fast", false, "остановиться на первом пропуске плана или первой ошибке")
 			fs.StringVar(&f.phase, "phase", "", "фаза `P`: live или build; без флага — CREAM_PHASE родителя, иначе по PID 1")
+			fs.StringVar(&f.source, "source", "", "искать новую версию только в источнике `S` и привязать к нему (без флага — по приоритету источников)")
 			fs.Var(&f.acceptRisk, "accept-risk", "обновлять расширение `ext` с targets.live: confirm (all — все); можно повторять")
 		},
 		Run: func(ctx *Context, args []string) (any, error) { return runUpgrade(ctx, args, f) }}
@@ -62,8 +63,8 @@ func runUpgrade(ctx *Context, args []string, f upgradeFlags) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := engine.UpgradeRequest{Names: args, All: f.all, AcceptRisk: f.acceptRisk, DryRun: f.dryRun,
-		FailFast: f.failFast}
+	r := engine.UpgradeRequest{Names: args, All: f.all, Source: f.source, AcceptRisk: f.acceptRisk,
+		DryRun: f.dryRun, FailFast: f.failFast}
 	if !f.yes && !f.dryRun && !ctx.Globals.JSON && ctx.App.Interactive != nil && ctx.App.Interactive() {
 		p := &prompter{in: bufio.NewReader(ctx.App.Stdin), out: ctx.Stderr()}
 		r.ConfirmRisk, r.Confirm = p.risk, p.plan
@@ -136,7 +137,8 @@ func (r upgradeResult) WriteText(w io.Writer) error {
 	return err
 }
 
-// writeUpgradePlan prints one line per item: name, versions, what happens.
+// writeUpgradePlan prints one line per item: name, versions, source (the
+// change of source as «from → to»), what happens.
 func writeUpgradePlan(w io.Writer, plan []engine.UpgradeItem, dryRun bool) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	for _, it := range plan {
@@ -144,9 +146,22 @@ func writeUpgradePlan(w io.Writer, plan []engine.UpgradeItem, dryRun bool) error
 		if it.To != it.From {
 			ver += " → " + it.To
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", it.Name, ver, upgradeNote(it, dryRun))
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", it.Name, ver, upgradeSourceText(it), upgradeNote(it, dryRun))
 	}
 	return tw.Flush()
+}
+
+// upgradeSourceText is the source column: the source, «from → to» when the
+// upgrade moves the extension to another one, «—» for none.
+func upgradeSourceText(it engine.UpgradeItem) string {
+	from, to := it.FromSource, it.Source
+	if from == "" {
+		from = "—"
+	}
+	if to == "" || to == it.FromSource {
+		return from
+	}
+	return from + " → " + to
 }
 
 // upgradeReasonText are the reasons in human words.

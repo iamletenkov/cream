@@ -14,7 +14,9 @@
         "action": "upgrade",
         "reason": "",
         "status": "upgraded",
-        "error": null
+        "error": null,
+        "from_source": "fixtures",
+        "source": "fixtures"
       },
       {
         "name": "upgrade-fixture",
@@ -23,7 +25,9 @@
         "action": "upgrade",
         "reason": "",
         "status": "upgraded",
-        "error": null
+        "error": null,
+        "from_source": "fixtures",
+        "source": "fixtures"
       },
       {
         "name": "noop",
@@ -32,7 +36,9 @@
         "action": "up-to-date",
         "reason": "",
         "status": "unchanged",
-        "error": null
+        "error": null,
+        "from_source": "fixtures",
+        "source": "fixtures"
       }
     ],
     "extensions": [

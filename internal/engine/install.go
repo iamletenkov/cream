@@ -60,6 +60,9 @@ type InstallResult struct {
 type installOpts struct {
 	reinstall, acceptRisk, allowSkip, allowDowngrade bool
 	dryRun                                           bool
+	// pinned are the extensions requested with a source (source/name or
+	// --source): the record is bound to it (source.pinned, ADR 0006).
+	pinned map[string]bool
 }
 
 // Operations of the registry history.
@@ -109,6 +112,7 @@ func (e *Engine) InstallAll(ctx context.Context, r InstallRequest) ([]InstallRes
 		return nil, cerr.New(cerr.ExitUsage, "usage.args", "install: несколько ссылок — только без параметров")
 	}
 	refs := make([]catalog.Ref, 0, len(r.Refs))
+	pinned := map[string]bool{}
 	for _, s := range r.Refs {
 		ref, err := catalog.ParseRef(s)
 		if err != nil {
@@ -122,6 +126,7 @@ func (e *Engine) InstallAll(ctx context.Context, r InstallRequest) ([]InstallRes
 			}
 			ref.Source = r.Source
 		}
+		pinned[ref.Name] = pinned[ref.Name] || ref.Source != ""
 		refs = append(refs, ref)
 	}
 
@@ -144,7 +149,7 @@ func (e *Engine) InstallAll(ctx context.Context, r InstallRequest) ([]InstallRes
 		changes = map[string][]config.Change{m.Name: ch}
 	}
 	o := installOpts{reinstall: r.Reinstall, acceptRisk: r.AcceptRisk, allowSkip: r.AllowSkip,
-		allowDowngrade: r.AllowDowngrade, dryRun: true}
+		allowDowngrade: r.AllowDowngrade, dryRun: true, pinned: pinned}
 	out, err := probe.installEntries(ctx, entries, changes, all, dirs, o)
 	if err != nil || r.DryRun {
 		e.installProbeWarnings(probe.Warn)
@@ -452,6 +457,29 @@ func installDecide(prev *Installed, en catalog.Entry, allowDowngrade bool) (stri
 	return installOpInstall, nil
 }
 
+// installPinned is source.pinned of the new record (ADR 0006, Р2): requested
+// with a source, or already bound to the source the entry comes from — a
+// repeat by name from the same source keeps the binding.
+func installPinned(j installJob, o installOpts) bool {
+	if o.pinned[j.entry.Manifest.Name] {
+		return true
+	}
+	return j.prev != nil && j.prev.Record.Source.Pinned && j.prev.Record.Source.Name == j.entry.Source.Source.Name
+}
+
+// installRepin is the record of an unchanged repeat requested with a source
+// whose record is not yet bound to it: the source of the entry (the tree is
+// the same — same version and digest), bound. ok is false when nothing changes.
+func installRepin(j installJob, o installOpts) (state.Record, bool) {
+	rec := j.prev.Record
+	if !o.pinned[rec.Name] || rec.Source.Pinned && rec.Source.Name == j.entry.Source.Source.Name {
+		return state.Record{}, false
+	}
+	rec.Source = installSourceRef(j.entry.Source)
+	rec.Source.Pinned = true
+	return rec, true
+}
+
 // installSourceRef is the registry form of the source an entry came from.
 func installSourceRef(d source.SourceDir) state.SourceRef {
 	ref := state.SourceRef{Name: d.Source.Name, Type: d.Source.Type, Origin: d.Source.URL}
@@ -550,6 +578,17 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 					"%s: установлено и параметры установки не менялись — хук install не запускался, значения ключей только для сборки не применены (--reinstall)", name)
 			}
 			res := &InstallResult{Record: j.prev.Record}
+			if rec, ok := installRepin(j, o); ok {
+				// The same tree requested with a source: only the binding
+				// changes (ADR 0006), no hook.
+				if err := e.Store.Put(rec); err != nil {
+					return res, err
+				}
+				res.Record = rec
+				if put, ok, gerr := e.Store.Get(name); gerr == nil && ok {
+					res.Record = *put
+				}
+			}
 			if rest := installNonScope(m, j.changes); len(rest) > 0 {
 				if _, err := e.Set(ctx, name, rest, SetOptions{}); err != nil {
 					return res, err
@@ -598,6 +637,7 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 	rec := state.Record{Name: name, Version: m.Version.String(), Kind: string(m.Kind),
 		Source: installSourceRef(j.entry.Source), ExtDigest: j.entry.Digest, ParamsDigest: j.layer.ParamsDigest,
 		Phase: j.phase, CreamVersion: e.installCreamVersion(), Files: files}
+	rec.Source.Pinned = installPinned(j, o)
 	from := ""
 	if j.prev != nil {
 		from = j.prev.Record.Version

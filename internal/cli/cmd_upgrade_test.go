@@ -1,10 +1,18 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/iamletenkov/cream/internal/catalog"
+	"github.com/iamletenkov/cream/internal/manifest"
+	"github.com/iamletenkov/cream/internal/paths"
+	"github.com/iamletenkov/cream/internal/source"
 )
 
 // upgradeCLIBump меняет версию расширения ext в каталоге dir на version.
@@ -102,9 +110,9 @@ func TestUpgradeText(t *testing.T) {
 		t.Errorf("dry-run: %d\n%s", out.Code, out.Stderr)
 	}
 	for _, want := range []string{
-		"upgrade-fixture  1.0.0 → 2.0.0  будет обновлено\n",
-		"noop             1.0.0          без изменений\n",
-		"live-confirm     1.0.0 → 1.1.0  пропущено (риск): ",
+		"upgrade-fixture  1.0.0 → 2.0.0  fixtures  будет обновлено\n",
+		"noop             1.0.0          fixtures  без изменений\n",
+		"live-confirm     1.0.0 → 1.1.0  fixtures  пропущено (риск): ",
 		"--accept-risk live-confirm",
 		"План: будет обновлено 1, без изменений 1, пропущено 1 (риск: live-confirm), ошибок 0\n",
 	} {
@@ -184,4 +192,100 @@ func TestUpgradeInteractive(t *testing.T) {
 			t.Errorf("%d\n%s", out.Code, out.Stderr)
 		}
 	})
+}
+
+// upgradeCLISources пишет sources.yaml под root списком источников
+// (имя, каталог — в порядке приоритета) и синхронизирует каждый.
+func upgradeCLISources(t *testing.T, root string, srcs ...[2]string) {
+	t.Helper()
+	l := paths.Layout{Root: root}
+	f := &source.File{}
+	for _, s := range srcs {
+		f.Sources = append(f.Sources, source.Source{Name: s[0], Type: source.TypePath, Path: s[1]})
+	}
+	if err := os.MkdirAll(filepath.Dir(l.Sources()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Save(l.Sources()); err != nil {
+		t.Fatal(err)
+	}
+	cream := manifest.ParseCreamBuild("1.0.0")
+	sy := &source.Syncer{Layout: l, Now: func() time.Time { return cliNow }, Validate: func(d string) (string, error) {
+		r, err := catalog.Validate(d, cream)
+		return r.CatalogVersion, err
+	}}
+	for _, s := range f.Sources {
+		if _, err := sy.Sync(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// ADR 0006 (случай selkies на Nano): upgrade-fixture поставлен из core
+// (1.0.0), stvor стоит первым и в нём новая 2.0.0; noop — та же версия в обоих.
+func TestUpgradeSourcePriorityCLI(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeRootFile(t, root, "/etc/os-release", "ID=debian\nVERSION_ID=12\n", 0o644)
+	core := installCLICatalog(t, root, "core", "1.0.0", map[string]string{
+		"noop": fixtureDir(t, "noop"), "upgrade-fixture": fixtureDir(t, "upgrade-fixture")})
+	upgradeCLISources(t, root, [2]string{"core", core})
+	for _, ext := range []string{"noop", "upgrade-fixture"} {
+		if out := runCLI(t, cliIn{Root: root}, "install", ext); out.Code != 0 {
+			t.Fatalf("install %s: %d\n%s", ext, out.Code, out.Stderr)
+		}
+	}
+	stvor := installCLICatalog(t, root, "stvor", "1.1.0", map[string]string{
+		"noop":            fixtureDir(t, "noop"),
+		"upgrade-fixture": cliTestdataDir(t, "catalog-next", "extensions", "upgrade-fixture")})
+	upgradeCLISources(t, root, [2]string{"stvor", stvor}, [2]string{"core", core})
+
+	out := runCLI(t, cliIn{Root: root}, "upgrade", "--all", "--dry-run")
+	if out.Code != 0 {
+		t.Fatalf("dry-run: %d\n%s", out.Code, out.Stderr)
+	}
+	for _, want := range []string{
+		"upgrade-fixture  1.0.0 → 2.0.0  core → stvor  будет обновлено\n",
+		"noop             1.0.0          core          без изменений\n",
+	} {
+		if !strings.Contains(out.Stdout, want) {
+			t.Errorf("нет %q в\n%s", want, out.Stdout)
+		}
+	}
+	out = runCLI(t, cliIn{Root: root}, "upgrade", "--json", "--all", "--dry-run")
+	var env struct {
+		Result struct {
+			Plan []map[string]any `json:"plan"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(out.Stdout), &env); err != nil {
+		t.Fatalf("%v\n%s", err, out.Stdout)
+	}
+	if len(env.Result.Plan) != 2 {
+		t.Fatalf("план: %v", env.Result.Plan)
+	}
+	for _, it := range env.Result.Plan {
+		if it["name"] == "upgrade-fixture" && (it["from_source"] != "core" || it["source"] != "stvor") {
+			t.Errorf("пункт плана: %v", it)
+		}
+	}
+	if out := runCLI(t, cliIn{Root: root}, "upgrade", "--source", "core", "upgrade-fixture"); out.Code != 0 ||
+		out.Stdout != "upgrade-fixture 1.0.0: installed (без изменений)\n" {
+		t.Errorf("--source core: %+v", out)
+	}
+	if out := runCLI(t, cliIn{Root: root}, "upgrade", "--source", "nope", "upgrade-fixture"); out.Code != 66 {
+		t.Errorf("--source nope: %+v", out)
+	}
+	if out := runCLI(t, cliIn{Root: root}, "upgrade", "--source", "stvor", "--all"); out.Code != 64 {
+		t.Errorf("--source с --all: %+v", out)
+	}
+	out = runCLI(t, cliIn{Root: root}, "upgrade", "upgrade-fixture")
+	if out.Code != 0 || out.Stdout != "upgrade-fixture 2.0.0: installed (изменено)\n" {
+		t.Errorf("upgrade: %+v", out)
+	}
+	// Реестр теперь называет stvor: повтор — без изменений, источник stvor.
+	out = runCLI(t, cliIn{Root: root}, "upgrade", "--all", "--dry-run")
+	if out.Code != 0 || !strings.Contains(out.Stdout, "upgrade-fixture  2.0.0  stvor  без изменений\n") {
+		t.Errorf("после upgrade: %d\n%s\n%s", out.Code, out.Stdout, out.Stderr)
+	}
 }

@@ -34,6 +34,10 @@ type SourceRef struct {
 	Origin         string `json:"origin"`
 	Resolved       string `json:"resolved"`
 	CatalogVersion string `json:"catalog_version"`
+	// Pinned binds the extension to source Name (installed as source/name or
+	// with --source, ADR 0006): upgrade looks only there. Absent (records of
+	// cream ≤ 1.5, installs by name) is false — the priority of sources.yaml.
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // FileRec is one file laid out by "files", with the digest written.

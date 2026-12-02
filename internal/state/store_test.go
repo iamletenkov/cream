@@ -123,6 +123,44 @@ func TestPutGolden(t *testing.T) {
 }
 `,
 		},
+		{
+			// Р2: привязка к источнику — аддитивное поле source.pinned; без
+			// привязки его нет (запись как у cream 1.5).
+			name: "pinned to its source",
+			rec: func() Record {
+				return Record{
+					Name: "teleport", Version: "5.0.0", Kind: "service", Status: StatusInstalled,
+					Source: SourceRef{Name: "stvor", Type: "archive", Pinned: true},
+					Phase:  "live", CreamVersion: "1.6.0",
+				}
+			},
+			want: `{
+  "schema": "cream-state/v1",
+  "name": "teleport",
+  "version": "5.0.0",
+  "kind": "service",
+  "status": "installed",
+  "source": {
+    "name": "stvor",
+    "type": "archive",
+    "origin": "",
+    "resolved": "",
+    "catalog_version": "",
+    "pinned": true
+  },
+  "ext_digest": "",
+  "params_digest": "",
+  "phase": "live",
+  "installed_at": "2026-10-18T10:00:00Z",
+  "updated_at": "2026-10-18T10:00:00Z",
+  "cream_version": "1.6.0",
+  "files": [],
+  "bin": [],
+  "configure": null,
+  "reboot_required": false
+}
+`,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
