@@ -140,6 +140,97 @@ func TestHookSourceEnv(t *testing.T) {
 	sourceAuthNoTrace(t, te.Root, sourceAuthKey)
 }
 
+// Р5, Р13: ключ без базы раздачи хуку не нужен — у него нет допустимого
+// адресата. Файл ключа не читается (нет предупреждения source.auth_missing),
+// CREAM_SOURCE_TOKEN нет, CREAM_SOURCE_NAME есть.
+func TestHookSourceKeyWithoutDist(t *testing.T) {
+	t.Parallel()
+	logDir := t.TempDir()
+	keyFile := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyFile, []byte(sourceAuthKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	te := installEngine(t, installSrc{"stvor", envCatalog(t, logDir, "1.0.0", "missing", "present", "stored")})
+	only := []string{"CREAM_SOURCE_NAME=stvor"}
+	for _, tc := range []struct {
+		ext  string
+		auth source.Auth
+	}{
+		{"missing", source.Auth{AuthFile: keyFile + ".none"}},
+		{"present", source.Auth{AuthFile: keyFile}},
+		{"stored", source.Auth{Token: sourceAuthKey}},
+	} {
+		if err := source.SaveAuth(te.L.Sources(), "stvor", tc.auth); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := te.Install(context.Background(), InstallRequest{Refs: []string{"stvor/" + tc.ext}}); err != nil {
+			t.Fatalf("install %s: %v (stderr %s)", tc.ext, err, te.Err.String())
+		}
+		if got := envLog(t, logDir, tc.ext, "install"); !slices.Equal(got, only) {
+			t.Errorf("install %s: %q, ждали %q", tc.ext, got, only)
+		}
+	}
+	if w := te.Warn.List(); len(w) != 0 {
+		t.Errorf("ключ без базы прочитан: предупреждения %+v", w)
+	}
+	if strings.Contains(te.Err.String(), sourceAuthKey) || strings.Contains(te.Out.String(), sourceAuthKey) {
+		t.Errorf("ключ в выводе cream:\n%s", te.Err.String())
+	}
+}
+
+// Р6: CREAM_SOURCE_* получают только хуки install и upgrade; configure и
+// действия расширения из источника с базой и ключом их не видят.
+func TestSourceEnvNotInConfigureAndAction(t *testing.T) {
+	t.Parallel()
+	logDir := t.TempDir()
+	dir := t.TempDir()
+	body := "schema: cream/v1\nname: cream-fixtures\nversion: 1.0.0\nroots: [extensions]\n"
+	if err := os.WriteFile(filepath.Join(dir, "cream-catalog.yaml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	catalogWrite(t, dir, "act", "extension.yaml", "schema: cream/v1\nname: act\nversion: 1.0.0\n"+
+		"summary: фикстура act\ncream: \">=1.0.0\"\nplatform: {family: deb, arch: [amd64, arm64]}\n"+
+		"hooks:\n  install: {}\n  configure: {stage: system}\n  remove: {}\n"+
+		"actions:\n  env: {summary: \"окружение\", args: free, lock: none}\n")
+	logScript := func(name string) string {
+		return "#!/bin/sh\nset -eu\nenv | grep '^CREAM_SOURCE_' | sort > '" +
+			filepath.Join(logDir, name) + "' || true\n"
+	}
+	for _, h := range []string{"install", "configure", "remove"} {
+		catalogWrite(t, dir, "act", "hooks/"+h, logScript("act."+h))
+	}
+	catalogWrite(t, dir, "act", "actions/env", logScript("act.action"))
+	if err := os.Chmod(filepath.Join(dir, "extensions", "act", "actions", "env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	te := installEngine(t, installSrc{"stvor", dir})
+	keyFile := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyFile, []byte(sourceAuthKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.SaveAuth(te.L.Sources(), "stvor", source.Auth{Dist: sourceAuthDist, AuthFile: keyFile}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.Install(context.Background(), InstallRequest{Refs: []string{"stvor/act"}}); err != nil {
+		t.Fatalf("install act: %v (stderr %s)", err, te.Err.String())
+	}
+	if got := envLog(t, logDir, "act", "install"); len(got) != 3 {
+		t.Fatalf("install act: %q — хук install должен видеть CREAM_SOURCE_*", got)
+	}
+	if err := te.Configure(context.Background(), "act", "", ConfigureOptions{FromUnit: true}); err != nil {
+		t.Fatalf("configure act: %v (stderr %s)", err, te.Err.String())
+	}
+	if _, err := te.RunAction(context.Background(), ActionRequest{Ext: "act", Action: "env"}); err != nil {
+		t.Fatalf("run act/env: %v (stderr %s)", err, te.Err.String())
+	}
+	for _, h := range []string{"configure", "action"} {
+		if got := envLog(t, logDir, "act", h); got == nil || len(got) != 0 {
+			t.Errorf("%s act: %q, ждали пусто", h, got)
+		}
+	}
+}
+
 // sourceAuthNoTrace — строки s нет ни в одном файле дерева root (кроме auth.d,
 // где ключ хранится по --auth-stdin).
 func sourceAuthNoTrace(t *testing.T, root, s string) {

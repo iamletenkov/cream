@@ -499,8 +499,10 @@ func installSourceRef(d source.SourceDir) state.SourceRef {
 
 // installSourceEnv gives the install or upgrade hook the source of the
 // entry (ADR 0006, Р6): CREAM_SOURCE_NAME and CREAM_SOURCE_DIST when the
-// source has a base or a key, CREAM_SOURCE_TOKEN when the key can be read
-// now. A missing or bad key file is a warning (source.auth_missing,
+// source has a base or a key, CREAM_SOURCE_TOKEN when the source has a base
+// and the key can be read now. A key without a base has no allowed
+// destination for the hook (Р5, Р13): it is neither read nor passed. A
+// missing or bad key file is a warning (source.auth_missing,
 // source.auth_invalid) — the hook runs without the key and decides; an
 // unsafe auth.d refuses the operation (77 perm.auth).
 func (e *Engine) installSourceEnv(env *runner.EnvInput, d source.SourceDir) error {
@@ -512,6 +514,9 @@ func (e *Engine) installSourceEnv(env *runner.EnvInput, d source.SourceDir) erro
 		return err
 	}
 	env.SourceName, env.SourceDist = d.Source.Name, a.Dist
+	if a.Dist == "" {
+		return nil
+	}
 	k, err := a.Key()
 	if err != nil {
 		e.warn(cerr.CodeOf(err), "источник %s: %v — хук без ключа", d.Source.Name, err)
