@@ -19,14 +19,23 @@ import (
 
 var syncNow = time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 
-// fakeFetcher serves fixed bodies by URL and counts calls.
+// fakeFetcher serves fixed bodies by URL and counts calls; for https it
+// reads the key like the real fetcher and records it.
 type fakeFetcher struct {
 	bodies map[string][]byte
 	calls  int
+	keys   []string
 }
 
-func (f *fakeFetcher) Fetch(_ context.Context, url string, w io.Writer, limit int64) error {
+func (f *fakeFetcher) Fetch(_ context.Context, url string, w io.Writer, limit int64, key KeyFunc) error {
 	f.calls++
+	if key != nil && strings.HasPrefix(url, "https://") {
+		k, err := key()
+		if err != nil {
+			return err
+		}
+		f.keys = append(f.keys, k)
+	}
 	b, ok := f.bodies[url]
 	if !ok {
 		return cerr.New(cerr.ExitSource, "source.fetch", "нет %s", url)
@@ -415,4 +424,107 @@ func TestSwapInFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Р13: ключ источника читается только для https-архива — в момент загрузки;
+// file://- и path-источник с --auth-file на несуществующий путь
+// синхронизируются; https без файла ключа — 69 source.auth_missing.
+func TestSyncAuth(t *testing.T) {
+	t.Parallel()
+	good := makeTarGz(t, []tarEntry{{name: "c/", typ: tar.TypeDir}, {name: "c/cream-catalog.yaml", body: "4.0.0"}})
+	sum := sha256Hex(good)
+	dir := t.TempDir()
+	missing := Auth{AuthFile: filepath.Join(dir, "none"), Dist: "https://portal.example/dist"}
+
+	t.Run("file:// без файла ключа", func(t *testing.T) {
+		t.Parallel()
+		arch := filepath.Join(t.TempDir(), "c.tar.gz")
+		if err := os.WriteFile(arch, good, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s, _ := newSyncer(t, NewHTTPFetcher(nil))
+		s.Auth = func(string) (Auth, error) { return missing, nil }
+		if _, err := s.Sync(context.Background(), Source{Name: "stvor", Type: TypeArchive,
+			URL: "file://" + arch, SHA256: sum}); err != nil {
+			t.Errorf("Sync: %v", err)
+		}
+	})
+
+	t.Run("path без файла ключа", func(t *testing.T) {
+		t.Parallel()
+		s, _ := newSyncer(t, nil)
+		s.Auth = func(string) (Auth, error) {
+			t.Error("ключ запрошен для path")
+			return missing, nil
+		}
+		dev := filepath.Join(t.TempDir(), "dev")
+		writeTree(t, dev, map[string]string{"cream-catalog.yaml": "0.1"})
+		if _, err := s.Sync(context.Background(), Source{Name: "dev", Type: TypePath, Path: dev}); err != nil {
+			t.Errorf("Sync: %v", err)
+		}
+	})
+
+	const url = "https://portal.example/c.tar.gz"
+	t.Run("https без файла ключа", func(t *testing.T) {
+		t.Parallel()
+		ff := &fakeFetcher{bodies: map[string][]byte{url: good}}
+		s, _ := newSyncer(t, ff)
+		s.Auth = func(string) (Auth, error) { return missing, nil }
+		_, err := s.Sync(context.Background(), Source{Name: "stvor", Type: TypeArchive, URL: url, SHA256: sum})
+		wantCerr(t, err, cerr.ExitSource, "source.auth_missing")
+		if !strings.Contains(err.Error(), missing.AuthFile) {
+			t.Errorf("в ошибке нет пути: %v", err)
+		}
+		if _, err := os.Stat(s.Layout.SourceCache("stvor")); !os.IsNotExist(err) {
+			t.Errorf("кеш появился: %v", err)
+		}
+	})
+
+	t.Run("https с ключом из файла", func(t *testing.T) {
+		t.Parallel()
+		key := filepath.Join(t.TempDir(), "key")
+		if err := os.WriteFile(key, []byte(testKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ff := &fakeFetcher{bodies: map[string][]byte{url: good}}
+		s, _ := newSyncer(t, ff)
+		var asked []string
+		s.Auth = func(name string) (Auth, error) {
+			asked = append(asked, name)
+			return Auth{AuthFile: key}, nil
+		}
+		e, err := s.Sync(context.Background(), Source{Name: "stvor", Type: TypeArchive, URL: url, SHA256: sum})
+		if err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if len(ff.keys) != 1 || ff.keys[0] != testKey || len(asked) != 1 || asked[0] != "stvor" {
+			t.Errorf("ключи %q, запрошены %q", ff.keys, asked)
+		}
+		if e.Origin != url {
+			t.Errorf("origin %q", e.Origin)
+		}
+	})
+
+	t.Run("ошибка чтения auth.d — только при https", func(t *testing.T) {
+		t.Parallel()
+		ff := &fakeFetcher{bodies: map[string][]byte{url: good}}
+		s, _ := newSyncer(t, ff)
+		s.Auth = func(string) (Auth, error) {
+			return Auth{}, cerr.New(cerr.ExitPerm, "perm.auth", "auth.d/stvor.yaml: права шире 0600")
+		}
+		_, err := s.Sync(context.Background(), Source{Name: "stvor", Type: TypeArchive, URL: url, SHA256: sum})
+		wantCerr(t, err, cerr.ExitPerm, "perm.auth")
+	})
+
+	t.Run("без Auth — без ключа", func(t *testing.T) {
+		t.Parallel()
+		ff := &fakeFetcher{bodies: map[string][]byte{url: good}}
+		s, _ := newSyncer(t, ff)
+		if _, err := s.Sync(context.Background(), Source{Name: "stvor", Type: TypeArchive, URL: url, SHA256: sum}); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if len(ff.keys) != 1 || ff.keys[0] != "" {
+			t.Errorf("ключи %q", ff.keys)
+		}
+	})
 }

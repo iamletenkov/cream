@@ -360,8 +360,9 @@ func (c *checker) source(args []string, w *cerr.Warnings) error {
 		w.Add("check.unsupported", "cream source %s не проверяется на хосте — проверит гость", args[0])
 		return errSkip
 	}
-	f, pos, err := parseStepFlags(args[1:], map[string]bool{"archive": true, "sha256": true, "path": true},
-		map[string]bool{"sync": true, "replace": true})
+	f, pos, err := parseStepFlags(args[1:],
+		map[string]bool{"archive": true, "sha256": true, "path": true, "dist": true, "auth-file": true},
+		map[string]bool{"sync": true, "replace": true, "first": true, "auth-stdin": true})
 	if err != nil {
 		return err
 	}

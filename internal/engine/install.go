@@ -60,6 +60,9 @@ type InstallResult struct {
 type installOpts struct {
 	reinstall, acceptRisk, allowSkip, allowDowngrade bool
 	dryRun                                           bool
+	// pinned are the extensions requested with a source (source/name or
+	// --source): the record is bound to it (source.pinned, ADR 0006).
+	pinned map[string]bool
 }
 
 // Operations of the registry history.
@@ -109,6 +112,7 @@ func (e *Engine) InstallAll(ctx context.Context, r InstallRequest) ([]InstallRes
 		return nil, cerr.New(cerr.ExitUsage, "usage.args", "install: несколько ссылок — только без параметров")
 	}
 	refs := make([]catalog.Ref, 0, len(r.Refs))
+	pinned := map[string]bool{}
 	for _, s := range r.Refs {
 		ref, err := catalog.ParseRef(s)
 		if err != nil {
@@ -122,6 +126,7 @@ func (e *Engine) InstallAll(ctx context.Context, r InstallRequest) ([]InstallRes
 			}
 			ref.Source = r.Source
 		}
+		pinned[ref.Name] = pinned[ref.Name] || ref.Source != ""
 		refs = append(refs, ref)
 	}
 
@@ -144,7 +149,7 @@ func (e *Engine) InstallAll(ctx context.Context, r InstallRequest) ([]InstallRes
 		changes = map[string][]config.Change{m.Name: ch}
 	}
 	o := installOpts{reinstall: r.Reinstall, acceptRisk: r.AcceptRisk, allowSkip: r.AllowSkip,
-		allowDowngrade: r.AllowDowngrade, dryRun: true}
+		allowDowngrade: r.AllowDowngrade, dryRun: true, pinned: pinned}
 	out, err := probe.installEntries(ctx, entries, changes, all, dirs, o)
 	if err != nil || r.DryRun {
 		e.installProbeWarnings(probe.Warn)
@@ -452,7 +457,32 @@ func installDecide(prev *Installed, en catalog.Entry, allowDowngrade bool) (stri
 	return installOpInstall, nil
 }
 
+// installPinned is source.pinned of the new record (ADR 0006, Р2): requested
+// with a source, or already bound to the source the entry comes from — a
+// repeat by name from the same source keeps the binding.
+func installPinned(j installJob, o installOpts) bool {
+	if o.pinned[j.entry.Manifest.Name] {
+		return true
+	}
+	return j.prev != nil && j.prev.Record.Source.Pinned && j.prev.Record.Source.Name == j.entry.Source.Source.Name
+}
+
+// installRepin is the record of an unchanged repeat requested with a source
+// whose record is not yet bound to it: the source of the entry (the tree is
+// the same — same version and digest), bound. ok is false when nothing changes.
+func installRepin(j installJob, o installOpts) (state.Record, bool) {
+	rec := j.prev.Record
+	if !o.pinned[rec.Name] || rec.Source.Pinned && rec.Source.Name == j.entry.Source.Source.Name {
+		return state.Record{}, false
+	}
+	rec.Source = installSourceRef(j.entry.Source)
+	rec.Source.Pinned = true
+	return rec, true
+}
+
 // installSourceRef is the registry form of the source an entry came from.
+// A source with a base or a key (auth.d) leaves no address: origin is empty,
+// the name and resolved stay (ADR 0006, Р7).
 func installSourceRef(d source.SourceDir) state.SourceRef {
 	ref := state.SourceRef{Name: d.Source.Name, Type: d.Source.Type, Origin: d.Source.URL}
 	if d.Source.Type == source.TypePath {
@@ -461,7 +491,39 @@ func installSourceRef(d source.SourceDir) state.SourceRef {
 	if d.Lock != nil {
 		ref.Origin, ref.Resolved, ref.CatalogVersion = d.Lock.Origin, d.Lock.Resolved, d.Lock.CatalogVersion
 	}
+	if d.HasAuth {
+		ref.Origin = ""
+	}
 	return ref
+}
+
+// installSourceEnv gives the install or upgrade hook the source of the
+// entry (ADR 0006, Р6): CREAM_SOURCE_NAME and CREAM_SOURCE_DIST when the
+// source has a base or a key, CREAM_SOURCE_TOKEN when the source has a base
+// and the key can be read now. A key without a base has no allowed
+// destination for the hook (Р5, Р13): it is neither read nor passed. A
+// missing or bad key file is a warning (source.auth_missing,
+// source.auth_invalid) — the hook runs without the key and decides; an
+// unsafe auth.d refuses the operation (77 perm.auth).
+func (e *Engine) installSourceEnv(env *runner.EnvInput, d source.SourceDir) error {
+	if !d.HasAuth {
+		return nil
+	}
+	a, err := source.LoadAuth(e.L.Sources(), d.Source.Name, e.L.NeedsRoot())
+	if err != nil || a.IsZero() {
+		return err
+	}
+	env.SourceName, env.SourceDist = d.Source.Name, a.Dist
+	if a.Dist == "" {
+		return nil
+	}
+	k, err := a.Key()
+	if err != nil {
+		e.warn(cerr.CodeOf(err), "источник %s: %v — хук без ключа", d.Source.Name, err)
+		return nil
+	}
+	env.SourceToken = k
+	return nil
 }
 
 // installCandidate is one extension that could satisfy a missing
@@ -550,6 +612,17 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 					"%s: установлено и параметры установки не менялись — хук install не запускался, значения ключей только для сборки не применены (--reinstall)", name)
 			}
 			res := &InstallResult{Record: j.prev.Record}
+			if rec, ok := installRepin(j, o); ok {
+				// The same tree requested with a source: only the binding
+				// changes (ADR 0006), no hook.
+				if err := e.Store.Put(rec); err != nil {
+					return res, err
+				}
+				res.Record = rec
+				if put, ok, gerr := e.Store.Get(name); gerr == nil && ok {
+					res.Record = *put
+				}
+			}
 			if rest := installNonScope(m, j.changes); len(rest) > 0 {
 				if _, err := e.Set(ctx, name, rest, SetOptions{}); err != nil {
 					return res, err
@@ -564,6 +637,12 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 	// the parameters, before the tree.
 	buildEnv, err := config.BuildValues(m.Config, j.build, j.op == installOpInstall)
 	if err != nil {
+		return nil, err
+	}
+	// The source's base and key for the hook (Р6) — before the tree: an
+	// unsafe auth.d refuses the operation with nothing changed.
+	var srcEnv runner.EnvInput
+	if err := e.installSourceEnv(&srcEnv, j.entry.Source); err != nil {
 		return nil, err
 	}
 	// Parameters are checked before the tree and written after files (§6.5,
@@ -598,6 +677,7 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 	rec := state.Record{Name: name, Version: m.Version.String(), Kind: string(m.Kind),
 		Source: installSourceRef(j.entry.Source), ExtDigest: j.entry.Digest, ParamsDigest: j.layer.ParamsDigest,
 		Phase: j.phase, CreamVersion: e.installCreamVersion(), Files: files}
+	rec.Source.Pinned = installPinned(j, o)
 	from := ""
 	if j.prev != nil {
 		from = j.prev.Record.Version
@@ -605,7 +685,8 @@ func (e *Engine) installOne(ctx context.Context, j installJob, o installOpts) (*
 		rec.Held = j.prev.Record.Held
 		rec.SecretsRev = j.prev.Record.SecretsRev
 	}
-	hook, env := manifest.HookInstall, runner.EnvInput{Phase: j.phase, Build: buildEnv}
+	hook, env := manifest.HookInstall, runner.EnvInput{Phase: j.phase, Build: buildEnv,
+		SourceName: srcEnv.SourceName, SourceDist: srcEnv.SourceDist, SourceToken: srcEnv.SourceToken}
 	if upgrade {
 		env.PrevVersion = from
 		if hasHook(m, manifest.HookUpgrade) {

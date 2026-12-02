@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,6 +248,59 @@ func TestSourceAdd(t *testing.T) {
 		}
 	})
 
+	t.Run("--first ставит источник первым", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		l := paths.Layout{Root: root}
+		cat := sourceCopyFixture(t, root, "catalog", "catalog")
+		other := sourceCopyFixture(t, root, "other", "catalog-next")
+		steps := []struct {
+			name        string
+			args        []string
+			wantChanged bool
+			wantPos     int
+			wantNames   string
+		}{
+			{"core без --first", []string{"add", "core", "--path", cat}, true, 1, "core"},
+			{"stvor без --first — в конец", []string{"add", "stvor", "--path", cat}, true, 2, "core,stvor"},
+			{"те же поля с --first — наверх", []string{"add", "stvor", "--path", cat, "--first"}, true, 1, "stvor,core"},
+			{"повтор с --first у первого — без изменений", []string{"add", "stvor", "--path", cat, "--first"}, false, 1,
+				"stvor,core"},
+			{"--replace без --first держит место", []string{"add", "core", "--path", other, "--replace"}, true, 2,
+				"stvor,core"},
+			{"--replace --first переносит наверх", []string{"add", "core", "--path", cat, "--replace", "--first"}, true, 1,
+				"core,stvor"},
+			{"новый с --first", []string{"add", "edge", "--path", other, "--first"}, true, 1, "edge,core,stvor"},
+		}
+		for _, st := range steps {
+			out := sourceRunCLI(t, d, cliIn{Root: root}, append([]string{"source", "--json"}, st.args...)...)
+			if out.Code != 0 {
+				t.Fatalf("%s: %+v", st.name, out)
+			}
+			var res struct {
+				Changed  bool `json:"changed"`
+				Position int  `json:"position"`
+			}
+			if err := json.Unmarshal(sourceParse(t, out).Result, &res); err != nil {
+				t.Fatal(err)
+			}
+			if res.Changed != st.wantChanged || res.Position != st.wantPos {
+				t.Errorf("%s: changed=%v position=%d, ждали %v %d", st.name, res.Changed, res.Position,
+					st.wantChanged, st.wantPos)
+			}
+			if got := strings.Join(sourceNames(t, l), ","); got != st.wantNames {
+				t.Errorf("%s: порядок %s, ждали %s", st.name, got, st.wantNames)
+			}
+		}
+		f, err := source.LoadFile(l.Sources(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := f.Get("core"); s.Path != cat {
+			t.Errorf("--replace --first не заменил поля: %+v", s)
+		}
+	})
+
 	t.Run("archive: sha256 не совпал — записи нет", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
@@ -293,6 +348,7 @@ func TestSourceAdd(t *testing.T) {
 			{"remove отсутствующего", []string{"remove", "nope"}, 66, "not_found.source"},
 			{"sync отсутствующего", []string{"sync", "nope"}, 66, "not_found.source"},
 			{"--replace у list", []string{"list", "--replace"}, 64, "usage.flag"},
+			{"--first у sync", []string{"sync", "--first"}, 64, "usage.flag"},
 		}
 		for _, tc := range tests {
 			args := append([]string{"source", "--json"}, tc.args...)
@@ -465,6 +521,308 @@ func TestSourcePrivateCacheLock(t *testing.T) {
 	for range 2 {
 		if out := <-codes; out.Code != 0 {
 			t.Errorf("параллельный sync: %+v", out)
+		}
+	}
+}
+
+// sources.yaml после `source add … --first` — схема cream 1.5: меняется только
+// порядок записей, и файл побайтно совпадает с фикстурой
+// testdata/contract/sources-1.5, которую make contract-old читает настоящим
+// cream 1.5.0 (откат cream агентом не запирает источники, Р12).
+func TestSourceAddFirstContract(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	l := paths.Layout{Root: root}
+	const sum = "9f2c000000000000000000000000000000000000000000000000000000000001"
+	steps := [][]string{
+		{"source", "add", "core", "--path", "/usr/share/cream-catalogs/core-5.30.1"},
+		{"source", "add", "stvor", "--first", "--archive",
+			"https://portal.example/dist/cream-extensions/v5.33.0/cream-extensions-5.33.0.tar.gz", "--sha256", sum},
+	}
+	for _, args := range steps {
+		if out := sourceRunCLI(t, sourceTestDeps(), cliIn{Root: root}, args...); out.Code != 0 {
+			t.Fatalf("%v: %+v", args, out)
+		}
+	}
+	got, err := os.ReadFile(l.Sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join("..", "..", "testdata", "contract", "sources-1.5", "sources.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("sources.yaml:\n%s\nфикстура:\n%s", got, want)
+	}
+}
+
+// sourceTestKey — значение ключа в тестах: ни один вывод cream его не содержит.
+const sourceTestKey = "hunter2-dist"
+
+// sourceNoKey проверяет, что значения ключа нет ни в stdout, ни в stderr.
+func sourceNoKey(t *testing.T, what string, out cliOut) {
+	t.Helper()
+	if strings.Contains(out.Stdout, sourceTestKey) || strings.Contains(out.Stderr, sourceTestKey) {
+		t.Errorf("%s: значение ключа в выводе:\n%s\n%s", what, out.Stdout, out.Stderr)
+	}
+}
+
+// sourceAuthView — вид ключа и база в result source add/show.
+type sourceAuthView struct {
+	Source struct {
+		Dist string `json:"dist"`
+		Auth string `json:"auth"`
+	} `json:"source"`
+}
+
+func sourceAuthOf(t *testing.T, out cliOut) sourceAuthView {
+	t.Helper()
+	var v sourceAuthView
+	if err := json.Unmarshal(sourceParse(t, out).Result, &v); err != nil {
+		t.Fatalf("result: %v\n%s", err, out.Stdout)
+	}
+	return v
+}
+
+// Р12: база и ключ источника — в auth.d/<имя>.yaml (0600), не в
+// sources.yaml: после `--first --dist --auth-file` и после `--auth-stdin`
+// sources.yaml побайтно равен фикстуре, которую читает cream 1.5.0
+// (make contract-old). Р4: show/list — только вид ключа; --replace без
+// флагов ключа сохраняет его; другой ключ без --replace — конфликт;
+// source remove удаляет auth.d.
+func TestSourceAddAuth(t *testing.T) {
+	t.Parallel()
+	const (
+		sum  = "9f2c000000000000000000000000000000000000000000000000000000000001"
+		url  = "https://portal.example/dist/cream-extensions/v5.33.0/cream-extensions-5.33.0.tar.gz"
+		dist = "https://portal.example/dist"
+	)
+	fixture, err := os.ReadFile(filepath.Join("..", "..", "testdata", "contract", "sources-1.5", "sources.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sourceTestDeps()
+	core := []string{"source", "add", "core", "--path", "/usr/share/cream-catalogs/core-5.30.1"}
+	stvor := []string{"source", "add", "stvor", "--first", "--archive", url, "--sha256", sum}
+
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		stdin string
+		want  source.Auth
+		kind  string
+	}{
+		{"auth-file", []string{"--dist", dist + "/", "--auth-file", "/run/secrets/stvor-dist"}, "",
+			source.Auth{Dist: dist, AuthFile: "/run/secrets/stvor-dist"}, "file:/run/secrets/stvor-dist"},
+		{"auth-stdin", []string{"--dist", dist, "--auth-stdin"}, sourceTestKey + "\n",
+			source.Auth{Dist: dist, Token: sourceTestKey}, "stored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			l := paths.Layout{Root: root}
+			if out := sourceRunCLI(t, d, cliIn{Root: root}, core...); out.Code != 0 {
+				t.Fatalf("add core: %+v", out)
+			}
+			args := append(append(append([]string{}, stvor...), tc.flags...), "--json")
+			out := sourceRunCLI(t, d, cliIn{Root: root, Stdin: tc.stdin}, args...)
+			if out.Code != 0 {
+				t.Fatalf("add stvor: %+v", out)
+			}
+			sourceNoKey(t, "add", out)
+			if v := sourceAuthOf(t, out); v.Source.Dist != dist || v.Source.Auth != tc.kind {
+				t.Errorf("add: dist %q, auth %q", v.Source.Dist, v.Source.Auth)
+			}
+			got, err := os.ReadFile(l.Sources())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, fixture) {
+				t.Errorf("sources.yaml:\n%s\nфикстура:\n%s", got, fixture)
+			}
+			p := source.AuthPath(l.Sources(), "stvor")
+			if st, err := os.Stat(p); err != nil || st.Mode().Perm() != 0o600 {
+				t.Fatalf("auth.d: %v, %v", st, err)
+			}
+			if a, err := source.LoadAuth(l.Sources(), "stvor", false); err != nil || a != tc.want {
+				t.Errorf("auth.d = %+v, %v; ждали %+v", a, err, tc.want)
+			}
+
+			out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "show", "stvor", "--json")
+			sourceNoKey(t, "show --json", out)
+			if v := sourceAuthOf(t, out); out.Code != 0 || v.Source.Dist != dist || v.Source.Auth != tc.kind {
+				t.Errorf("show: %+v", out)
+			}
+			out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "show", "stvor")
+			sourceNoKey(t, "show", out)
+			if !strings.Contains(out.Stdout, "dist: "+dist+"\n") || !strings.Contains(out.Stdout, "auth: "+tc.kind+"\n") {
+				t.Errorf("show текстом:\n%s", out.Stdout)
+			}
+			for _, args := range [][]string{{"source", "list", "--json"}, {"source", "list"}} {
+				out = sourceRunCLI(t, d, cliIn{Root: root}, args...)
+				sourceNoKey(t, "list", out)
+				if out.Code != 0 {
+					t.Errorf("%v: %+v", args, out)
+				}
+			}
+
+			// Повтор тех же полей и ключа — без изменений.
+			out = sourceRunCLI(t, d, cliIn{Root: root, Stdin: tc.stdin}, args...)
+			if out.Code != 0 || !strings.Contains(out.Stdout, `"changed": false`) {
+				t.Errorf("повтор: %+v", out)
+			}
+			// Другая база без --replace — конфликт, auth.d прежний.
+			out = sourceRunCLI(t, d, cliIn{Root: root}, append(append([]string{}, stvor...),
+				"--dist", "https://other.example/dist", "--json")...)
+			if out.Code != 65 || sourceErrCode(t, out) != "source.conflict" {
+				t.Errorf("другая база: %+v", out)
+			}
+			// --replace без флагов ключа и базы сохраняет их.
+			out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "add", "stvor", "--replace", "--archive",
+				url+"?v=2", "--sha256", sum, "--json")
+			if out.Code != 0 {
+				t.Fatalf("--replace: %+v", out)
+			}
+			if a, err := source.LoadAuth(l.Sources(), "stvor", false); err != nil || a != tc.want {
+				t.Errorf("после --replace auth.d = %+v, %v", a, err)
+			}
+			// --replace с другим видом ключа заменяет только ключ.
+			out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "add", "stvor", "--replace", "--archive",
+				url+"?v=2", "--sha256", sum, "--auth-file", "/run/secrets/other", "--json")
+			if out.Code != 0 || !strings.Contains(out.Stdout, `"changed": true`) {
+				t.Fatalf("--replace --auth-file: %+v", out)
+			}
+			if a, _ := source.LoadAuth(l.Sources(), "stvor", false); a != (source.Auth{Dist: dist, AuthFile: "/run/secrets/other"}) {
+				t.Errorf("после --replace --auth-file auth.d = %+v", a)
+			}
+
+			out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "remove", "stvor")
+			if out.Code != 0 {
+				t.Fatalf("remove: %+v", out)
+			}
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Errorf("source remove оставил auth.d: %v", err)
+			}
+		})
+	}
+
+	t.Run("отказы", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		base := []string{"source", "add", "s", "--path", "/srv/catalog"}
+		for _, tc := range []struct {
+			name  string
+			args  []string
+			stdin string
+			exit  int
+			code  string
+		}{
+			{"auth-file relative", []string{"--auth-file", "key"}, "", 64, "usage.source"},
+			{"auth-file and auth-stdin", []string{"--auth-file", "/k", "--auth-stdin"}, sourceTestKey, 64, "usage.args"},
+			{"dist http", []string{"--dist", "http://portal.example/dist"}, "", 64, "usage.source"},
+			{"dist credentials", []string{"--dist", "https://u:" + sourceTestKey + "@portal.example/dist"}, "", 64,
+				"usage.source"},
+			{"auth-stdin empty", []string{"--auth-stdin"}, "", 65, "source.auth_invalid"},
+			{"auth-stdin two lines", []string{"--auth-stdin"}, sourceTestKey + "\n" + sourceTestKey + "\n", 65,
+				"source.auth_invalid"},
+		} {
+			args := append(append(append([]string{}, base...), tc.args...), "--json")
+			out := sourceRunCLI(t, d, cliIn{Root: root, Stdin: tc.stdin}, args...)
+			if out.Code != tc.exit || sourceErrCode(t, out) != tc.code {
+				t.Errorf("%s: %+v", tc.name, out)
+			}
+			sourceNoKey(t, tc.name, out)
+		}
+		for _, args := range [][]string{{"sync", "--dist", "https://h/d"}, {"show", "s", "--auth-file", "/k"},
+			{"list", "--auth-stdin"}} {
+			out := sourceRunCLI(t, d, cliIn{Root: root}, append(append([]string{"source"}, args...), "--json")...)
+			if out.Code != 64 || sourceErrCode(t, out) != "usage.flag" {
+				t.Errorf("%v: %+v", args, out)
+			}
+		}
+		if _, err := os.Stat(paths.Layout{Root: root}.Sources()); !os.IsNotExist(err) {
+			t.Errorf("отказ записал sources.yaml: %v", err)
+		}
+	})
+}
+
+// Р5, Р13, Р4: ключ уходит заголовком на https-хост архива и читается из
+// файла при каждой синхронизации; нет файла — 69 source.auth_missing с
+// путём; file://- и path-источник с отсутствующим файлом ключа работают;
+// права auth.d шире 0600 — 77 perm.auth.
+func TestSourceSyncAuth(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	l := paths.Layout{Root: root}
+	cat := sourceCopyFixture(t, root, "catalog", "catalog")
+	var buf bytes.Buffer
+	if err := source.Pack(cat, &buf, time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	archive := buf.Bytes()
+	sum := sha256.Sum256(archive)
+	auths := make(chan string, 8)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths <- r.Header.Get("Authorization")
+		_, _ = w.Write(archive)
+	}))
+	t.Cleanup(srv.Close)
+	d := sourceTestDeps()
+	d.fetch = source.NewHTTPFetcher(srv.Client())
+	key := filepath.Join(root, "key")
+	if err := os.WriteFile(key, []byte(sourceTestKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out := sourceRunCLI(t, d, cliIn{Root: root}, "source", "add", "stvor", "--archive", srv.URL+"/c.tar.gz",
+		"--sha256", hex.EncodeToString(sum[:]), "--auth-file", key, "--sync", "--json")
+	if out.Code != 0 {
+		t.Fatalf("add --sync: %+v", out)
+	}
+	sourceNoKey(t, "add --sync", out)
+	if got := <-auths; got != "Bearer "+sourceTestKey {
+		t.Errorf("заголовок %q", got)
+	}
+	if err := os.WriteFile(key, []byte(sourceTestKey+"-next"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := sourceRunCLI(t, d, cliIn{Root: root}, "source", "sync", "stvor", "--json"); out.Code != 0 {
+		t.Fatalf("sync: %+v", out)
+	}
+	if got := <-auths; got != "Bearer "+sourceTestKey+"-next" {
+		t.Errorf("новый ключ не прочитан: %q", got)
+	}
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "sync", "stvor", "--json")
+	if out.Code != 69 || sourceErrCode(t, out) != "source.auth_missing" || !strings.Contains(out.Stdout, key) {
+		t.Errorf("sync без файла ключа: %+v", out)
+	}
+	select {
+	case got := <-auths:
+		t.Errorf("запрос без ключа ушёл: %q", got)
+	default:
+	}
+	if err := os.Chmod(source.AuthPath(l.Sources(), "stvor"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out = sourceRunCLI(t, d, cliIn{Root: root}, "source", "sync", "stvor", "--json")
+	if out.Code != 77 || sourceErrCode(t, out) != "perm.auth" {
+		t.Errorf("auth.d 0644: %+v", out)
+	}
+
+	// Р13: file:// и path — ключ не читается, файла нет — не ошибка.
+	url, fsum := sourcePackFixture(t, root, "local", cat)
+	none := filepath.Join(root, "none")
+	for _, args := range [][]string{
+		{"source", "add", "local", "--archive", url, "--sha256", fsum, "--auth-file", none, "--sync", "--json"},
+		{"source", "add", "dev", "--path", cat, "--auth-file", none, "--sync", "--json"},
+		{"source", "sync", "local", "dev", "--json"},
+	} {
+		if out := sourceRunCLI(t, d, cliIn{Root: root}, args...); out.Code != 0 {
+			t.Errorf("%v: %+v", args, out)
 		}
 	}
 }

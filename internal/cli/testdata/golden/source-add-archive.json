@@ -11,7 +11,8 @@
       "synced": false,
       "lock": null
     },
-    "changed": true
+    "changed": true,
+    "position": 2
   },
   "warnings": [],
   "error": null

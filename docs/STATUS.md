@@ -23,6 +23,12 @@
 - PVE-приёмка пройдена: конфликт 67 без записей, граф без конфликта 0,
   kiosk 4.1.1 → 5.0.0 с wallpaper 0. VMID 990002 удалена вместе с дисками и ISO.
 
+- 1.6.0 готовится: ветка `feat/source-priority-auth` — приоритет источников и
+  привязка `источник/имя`, `source add --first`, ключ и база источника в `auth.d`,
+  `CREAM_SOURCE_*` хукам, пустой `origin` у источника с ключом
+  ([ADR 0006](adr/0006-upgrade-across-sources.md)); `make contract-old` читает
+  новый `sources.yaml` настоящим cream 1.5.0.
+
 ## Бэклог
 - Drop-in стадии обновляется при install/upgrade расширения, не при system init.
 - `runner`: Setpgid с stdin: pass может дать SIGTTIN при чтении tty.

@@ -65,10 +65,16 @@ var manCommands = map[string]manCommand{
 			"policy\\-rc.d, configure is only enabled and systemd is not touched. " +
 			"\\fB\\-\\-from\\-dir\\fR with \\fB\\-\\-record\\fR (one layer delivered by bisquite 2.x) is deprecated " +
 			"and goes in cream 2.0."},
-	"upgrade": {"upgrade extensions to the version in the source cache",
-		"Upgrades the named extensions (or all installed ones with \\fB\\-\\-all\\fR) to the version " +
-			"found in the source cache of the source each was installed from. " +
-			"cream first builds a plan, one line per extension: \\fBupgrade\\fR from \\(-> to, " +
+	"upgrade": {"upgrade extensions by the priority of sources",
+		"Upgrades the named extensions (or all installed ones with \\fB\\-\\-all\\fR) by the priority of " +
+			"sources, like apt pin\\-priority: the order of sources.yaml is the priority (see \\fBsource add " +
+			"\\-\\-first\\fR). An extension is taken from the first source that has it; a version there that is " +
+			"not newer than the installed one leaves it up to date (no downgrade, no reinstall, no look further). " +
+			"An extension installed as \\fIsource\\fR/\\fIname\\fR or with \\fB\\-\\-source\\fR is bound " +
+			"to that source and upgraded only from it; when that source is gone it stays as it is, with a warning. " +
+			"The registry entry then names the source the new version came from. " +
+			"cream first builds a plan, one line per extension: \\fBupgrade\\fR from \\(-> to with the source " +
+			"(old \\(-> new when it changes), " +
 			"\\fBup\\-to\\-date\\fR (nothing newer: no hook, no platform or risk check), \\fBheld\\fR " +
 			"(see \\fBhold\\fR) or \\fBblocked\\fR with a reason: \\fBrisk\\fR (targets.live: confirm without " +
 			"\\fB\\-\\-accept\\-risk\\fR), \\fBplatform\\fR, \\fBdependency\\fR, \\fBsource\\fR, \\fBversion\\fR. " +
@@ -131,6 +137,14 @@ var manFlags = map[string]map[string]string{
 		"path":    "add: catalog directory (absolute path); it is copied, not linked.",
 		"replace": "add: replace an existing source with different fields.",
 		"sync":    "add: synchronise at once; on failure the source is not saved.",
+		"first":   "add: put the source first \\(em the highest priority of install and upgrade; an existing one is moved up. Only the order of sources.yaml changes.",
+		"dist": "add: base \\fIURL\\fR of the source's distribution (https://, no credentials), given to " +
+			"install/upgrade hooks; kept in auth.d/\\fINAME\\fR.yaml next to sources.yaml (0600), not in sources.yaml.",
+		"auth-file": "add: absolute \\fIPATH\\fR of the source's key file, read at every https download " +
+			"(one line, at most 4 KiB); sent as Authorization: Bearer to the archive host only. " +
+			"The path is kept in auth.d, never the key.",
+		"auth-stdin": "add: the source's key as one line on stdin, kept in auth.d/\\fINAME\\fR.yaml (0600). " +
+			"Exclusive with \\fB\\-\\-auth\\-file\\fR; a key is never an argument.",
 	},
 	"validate": {"catalog": "Catalog directory containing cream-catalog.yaml."},
 	"catalog":  {"out": "pack: output archive file."},
@@ -170,6 +184,7 @@ var manFlags = map[string]map[string]string{
 		"yes":         "Same as \\fB\\-y\\fR.",
 		"fail-fast":   "Stop at the first blocked extension of the plan (nothing is upgraded) or at the first failed upgrade (the rest are not run).",
 		"accept-risk": "Upgrade the extension \\fIext\\fR although it has targets.live: confirm; repeat it or separate names with commas, \\fBall\\fR accepts every one.",
+		"source":      "Look for the new version only in source \\fIS\\fR and bind the extension to it (by default \\(em by the priority of sources); only with extension names, not with \\fB\\-\\-all\\fR.",
 	},
 	"remove": {
 		"purge":  "Also delete /etc/cream/<ext> and /var/lib/cream/ext/<ext>.",

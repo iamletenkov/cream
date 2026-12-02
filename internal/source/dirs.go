@@ -15,12 +15,15 @@ import (
 // SourceDir is a source with its cache directory: what the catalog layer
 // searches (§9.3). Synced is false when the cache does not exist yet ("not
 // synchronized" differs from "not in sources"); Lock is the sources.lock
-// entry, nil if there is none.
+// entry, nil if there is none. HasAuth is true when auth.d has a file for
+// the source (a base or a key, Р12): its address does not go into the
+// registry (ADR 0006, Р7).
 type SourceDir struct { //nolint:revive // имя закреплено контрактом плана (catalog.Entry.Source)
-	Source Source
-	Dir    string
-	Synced bool
-	Lock   *LockEntry
+	Source  Source
+	Dir     string
+	Synced  bool
+	Lock    *LockEntry
+	HasAuth bool
 }
 
 // Dirs returns the cache directories of f's sources in priority order. It
@@ -36,6 +39,10 @@ func Dirs(l paths.Layout, f *File, lock []LockEntry) ([]SourceDir, error) {
 	parentChecked := false
 	for _, s := range f.Sources {
 		d := SourceDir{Source: s, Dir: l.SourceCache(s.Name)}
+		if _, err := os.Lstat(AuthPath(l.Sources(), s.Name)); !errors.Is(err, fs.ErrNotExist) {
+			// Unreadable (EACCES) counts as present: the address stays hidden.
+			d.HasAuth = true
+		}
 		if st, err := os.Lstat(d.Dir); err == nil && st.IsDir() {
 			d.Synced = true
 			if check {

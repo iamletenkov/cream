@@ -1,0 +1,8 @@
+sources:
+  - name: stvor
+    type: archive
+    url: https://portal.example/dist/cream-extensions/v5.33.0/cream-extensions-5.33.0.tar.gz
+    sha256: 9f2c000000000000000000000000000000000000000000000000000000000001
+  - name: core
+    type: path
+    path: /usr/share/cream-catalogs/core-5.30.1

@@ -83,7 +83,7 @@ func TestHTTPFetcher(t *testing.T) {
 			t.Parallel()
 			f := NewHTTPFetcher(srv.Client())
 			var buf bytes.Buffer
-			err := f.Fetch(context.Background(), tc.url, &buf, tc.limit)
+			err := f.Fetch(context.Background(), tc.url, &buf, tc.limit, nil)
 			if tc.wantExit != 0 {
 				wantCerr(t, err, tc.wantExit, tc.wantCode)
 				return
@@ -133,7 +133,7 @@ func TestHTTPFetcherIdleTimeout(t *testing.T) {
 	f.idle = 200 * time.Millisecond
 	start := time.Now()
 	var buf bytes.Buffer
-	err := f.Fetch(context.Background(), srv.URL+"/slow", &buf, MaxArchiveSize)
+	err := f.Fetch(context.Background(), srv.URL+"/slow", &buf, MaxArchiveSize, nil)
 	wantCerr(t, err, cerr.ExitSource, "source.fetch")
 	if el := time.Since(start); el > 10*time.Second {
 		t.Errorf("обрыв через %v", el)
@@ -143,5 +143,98 @@ func TestHTTPFetcherIdleTimeout(t *testing.T) {
 	}
 	if buf.String() != "partial" {
 		t.Errorf("получено %q", buf.String())
+	}
+}
+
+// Р5, Р13: Authorization: Bearer уходит только на хост (схема, хост, порт)
+// запроса; перенаправление на другой хост — без заголовка, хотя Go сам
+// переносит его на тот же hostname с другим портом. Ключ читается только
+// для https и только в момент запроса.
+func TestHTTPFetcherAuth(t *testing.T) {
+	t.Parallel()
+	const key = "hunter2-dist"
+	type seen struct{ path, auth string }
+	got := make(chan seen, 16)
+	handler := func(other *httptest.Server) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			got <- seen{r.URL.Path, r.Header.Get("Authorization")}
+			switch r.URL.Path {
+			case "/to-self":
+				http.Redirect(w, r, "/ok", http.StatusFound)
+			case "/to-other":
+				http.Redirect(w, r, other.URL+"/ok", http.StatusFound)
+			default:
+				_, _ = w.Write([]byte("body"))
+			}
+		}
+	}
+	// Оба сервера — 127.0.0.1 с общим тестовым сертификатом, разные порты.
+	other := httptest.NewTLSServer(handler(nil))
+	t.Cleanup(other.Close)
+	srv := httptest.NewTLSServer(handler(other))
+	t.Cleanup(srv.Close)
+	calls := 0
+	keyFn := func() (string, error) { calls++; return key, nil }
+	f := NewHTTPFetcher(srv.Client())
+
+	fetch := func(url string, k KeyFunc) []seen {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := f.Fetch(context.Background(), url, &buf, MaxArchiveSize, k); err != nil {
+			t.Fatalf("Fetch %s: %v", url, err)
+		}
+		var out []seen
+		for {
+			select {
+			case s := <-got:
+				out = append(out, s)
+			default:
+				return out
+			}
+		}
+	}
+	if s := fetch(srv.URL+"/ok", keyFn); len(s) != 1 || s[0].auth != "Bearer "+key {
+		t.Errorf("тот же хост: %+v", s)
+	}
+	if s := fetch(srv.URL+"/to-self", keyFn); len(s) != 2 || s[1].auth != "Bearer "+key {
+		t.Errorf("перенаправление на тот же хост: %+v", s)
+	}
+	if s := fetch(srv.URL+"/to-other", keyFn); len(s) != 2 || s[0].auth != "Bearer "+key || s[1].auth != "" {
+		t.Errorf("перенаправление на другой хост: %+v", s)
+	}
+	if s := fetch(srv.URL+"/ok", nil); len(s) != 1 || s[0].auth != "" {
+		t.Errorf("без ключа: %+v", s)
+	}
+	if s := fetch(srv.URL+"/ok", func() (string, error) { return "", nil }); len(s) != 1 || s[0].auth != "" {
+		t.Errorf("пустой ключ: %+v", s)
+	}
+	if calls != 3 {
+		t.Errorf("ключ прочитан %d раз, ждали 3 (по разу на загрузку)", calls)
+	}
+
+	// file:// — ключ не читается вовсе (Р13).
+	file := filepath.Join(t.TempDir(), "c.tar.gz")
+	if err := os.WriteFile(file, []byte("body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failing := func() (string, error) {
+		t.Error("ключ прочитан для file://")
+		return "", nil
+	}
+	var buf bytes.Buffer
+	if err := f.Fetch(context.Background(), "file://"+file, &buf, MaxArchiveSize, failing); err != nil {
+		t.Errorf("file://: %v", err)
+	}
+
+	// Ошибка чтения ключа (нет файла) — отказ загрузки с её кодом, запроса нет.
+	missing := func() (string, error) {
+		return "", cerr.New(cerr.ExitSource, "source.auth_missing", "нет файла ключа /run/secrets/x")
+	}
+	err := f.Fetch(context.Background(), srv.URL+"/ok", &buf, MaxArchiveSize, missing)
+	wantCerr(t, err, cerr.ExitSource, "source.auth_missing")
+	select {
+	case s := <-got:
+		t.Errorf("запрос ушёл без ключа: %+v", s)
+	default:
 	}
 }

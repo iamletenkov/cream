@@ -49,8 +49,7 @@ func upgradeCatalog(t *testing.T, body string) string {
 }
 
 // upgradeInstalled ставит upgrade-fixture 1.0.0 из источника fixtures и
-// переключает тот же источник на каталог next (Р8: upgrade ищет в источнике
-// из реестра).
+// переключает тот же источник на каталог next.
 func upgradeInstalled(t *testing.T, next string) *testEngine {
 	t.Helper()
 	te := installEngine(t)
@@ -167,10 +166,13 @@ func TestUpgradeErrors(t *testing.T) {
 		{name: "nothing requested", wantExit: 64, wantCode: "usage.args"},
 		{name: "names and --all", names: []string{"noop"}, all: true, wantExit: 64, wantCode: "usage.args"},
 		{name: "not installed", names: []string{"noop"}, wantExit: 66, wantCode: "not_found.extension"},
+		// Источника из реестра нет, и ни в одном другом расширения нет (ADR
+		// 0006: без привязки ищем по приоритету источников).
 		{name: "source gone", names: []string{"noop"}, wantExit: 69, wantCode: "source.missing",
 			prep: func(t *testing.T, te *testEngine) {
 				installMust(t, te, "noop")
-				installSync(t, te, installSrc{"other", testdataDir(t, "catalog-next")})
+				installSync(t, te, installSrc{"other", installCatalog(t, "1.1.0", map[string]string{
+					"upgrade-fixture": testdataDir(t, "catalog-next", "extensions", "upgrade-fixture")})})
 			}},
 		{name: "downgrade", names: []string{"upgrade-fixture"}, wantExit: 65, wantCode: "version.downgrade",
 			prep: func(t *testing.T, te *testEngine) {

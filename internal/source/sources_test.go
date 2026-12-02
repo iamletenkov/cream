@@ -24,6 +24,7 @@ func TestAdd(t *testing.T) {
 		name        string
 		src         Source
 		replace     bool
+		first       bool
 		wantChanged bool
 		wantExit    int
 		wantCode    string
@@ -38,6 +39,16 @@ func TestAdd(t *testing.T) {
 			replace: true, wantChanged: true, wantNames: []string{"stvor", "dev"}},
 		{name: "new source goes last (lowest priority)", src: archiveSrc("extra"), wantChanged: true,
 			wantNames: []string{"stvor", "dev", "extra"}},
+		{name: "new source with first goes first", src: archiveSrc("extra"), first: true, wantChanged: true,
+			wantNames: []string{"extra", "stvor", "dev"}},
+		{name: "same fields with first, already first — unchanged", src: archiveSrc("stvor"), first: true,
+			wantNames: []string{"stvor", "dev"}},
+		{name: "same fields with first moves it up", src: Source{Name: "dev", Type: TypePath, Path: "/home/me/ext"},
+			first: true, wantChanged: true, wantNames: []string{"dev", "stvor"}},
+		{name: "other fields with replace and first moves it up", src: Source{Name: "dev", Type: TypePath, Path: "/srv/d"},
+			replace: true, first: true, wantChanged: true, wantNames: []string{"dev", "stvor"}},
+		{name: "other fields with first without replace", src: Source{Name: "dev", Type: TypePath, Path: "/srv/d"},
+			first: true, wantExit: cerr.ExitData, wantCode: "source.conflict"},
 		{name: "file:// archive", src: Source{Name: "off", Type: TypeArchive, URL: "file:///srv/c.tar.gz", SHA256: hexA},
 			wantChanged: true, wantNames: []string{"stvor", "dev", "off"}},
 		{name: "bare path instead of file://", src: Source{Name: "off", Type: TypeArchive, URL: "/srv/c.tar.gz", SHA256: hexA},
@@ -69,10 +80,10 @@ func TestAdd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := base()
-			changed, err := f.Add(tc.src, tc.replace)
+			changed, err := f.Add(tc.src, AddOpts{Replace: tc.replace, First: tc.first})
 			if tc.wantExit != 0 {
 				wantCerr(t, err, tc.wantExit, tc.wantCode)
-				if len(f.Sources) != 2 || f.Sources[0] != archiveSrc("stvor") {
+				if len(f.Sources) != 2 || f.Sources[0] != archiveSrc("stvor") || f.Sources[1].Path != "/home/me/ext" {
 					t.Errorf("файл изменён при отказе: %+v", f.Sources)
 				}
 				return
@@ -90,7 +101,7 @@ func TestAdd(t *testing.T) {
 			if strings.Join(names, ",") != strings.Join(tc.wantNames, ",") {
 				t.Errorf("порядок %v, ждали %v", names, tc.wantNames)
 			}
-			if tc.replace {
+			if tc.replace || tc.first {
 				if got := f.Sources[0]; got != tc.src {
 					t.Errorf("после replace %+v, ждали %+v", got, tc.src)
 				}

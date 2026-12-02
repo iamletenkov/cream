@@ -11,6 +11,7 @@
 | `/usr/lib/systemd/system/cream-configure-cloud-user.service` | юнит, который запускает экземпляры стадии `cloud-user` | 0644 |
 | `/usr/lib/cream/guest/linux-{amd64,arm64}/cream` | бинари для гостя при сборке образа (только из `.deb`) | 0755 |
 | `/etc/cream/sources.yaml` | источники ([формат](manifest.md#sourcesyaml)) | 0644 |
+| `/etc/cream/auth.d/<источник>.yaml` | база раздачи и ключ источника: `dist`, `auth_file` (путь) или `token` (значение `--auth-stdin`) — [ADR 0006](../adr/0006-upgrade-across-sources.md); cream 1.5 файл не читает | 0600, каталог 0700 |
 | `/etc/cream/<ext>/config` | несекретные настройки расширения, `EnvironmentFile` | 0644 |
 | `/etc/cream/<ext>/secrets` | секреты расширения | 0600 |
 | `/etc/systemd/system/cream-configure@<ext>.service.d/10-stage.conf` | порядок стадии `configure` | 0644 |
@@ -82,6 +83,7 @@ cream запускает хук и действие напрямую, без о�
 | `CREAM_LOCK_FD`, `CREAM_LOCK_MODE` | дескриптор и режим удерживаемой блокировки |
 | ключи настроек | все **несекретные** ключи `config.keys` под своими именами |
 | ключи `scope: build` | только у `install`/`upgrade` текущей операции: переданные значения и умолчания, секретные тоже ([манифест](manifest.md#ключи-scope-build)) |
+| `CREAM_SOURCE_NAME`, `CREAM_SOURCE_DIST`, `CREAM_SOURCE_TOKEN` | только у `install`/`upgrade` расширения из источника с базой или ключом (`auth.d`): имя источника, база раздачи, ключ — только если база задана (`--dist`) и файл ключа читается; файла нет — переменной нет, предупреждение `source.auth_missing`; базы нет — ключ хуку не передаётся и не читается. Ключ маскируется в выводе; передавайте его дальше только через stdin (`curl -H @-`) |
 | `TMPDIR` | только на OpenWrt: `/opt/cream/var/tmp` (на диске; `/tmp` там — ОЗУ) |
 | `IPKG_INSTROOT` | только на OpenWrt в фазе build: `/` — скрипты пакетов `apk add` включают службы без запуска, `uci-defaults` ждут первой загрузки (аналог `policy-rc.d`) |
 | `APK_CONFIG` | только на OpenWrt в фазе build: `/opt/cream/var/apk-build.conf` — `/etc/apk/config` образа плюс `preserve-env`, чтобы apk 3 передал `IPKG_INSTROOT` скриптам пакетов |

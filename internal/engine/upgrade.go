@@ -9,6 +9,7 @@ import (
 	"github.com/iamletenkov/cream/internal/catalog"
 	"github.com/iamletenkov/cream/internal/cerr"
 	"github.com/iamletenkov/cream/internal/resolve"
+	"github.com/iamletenkov/cream/internal/semver"
 	"github.com/iamletenkov/cream/internal/source"
 	"github.com/iamletenkov/cream/internal/state"
 )
@@ -56,6 +57,9 @@ type UpgradeRequest struct {
 	// Names are the extensions to upgrade; All — every installed one.
 	Names []string
 	All   bool
+	// Source is --source: the only source to look in, and the one the
+	// upgraded record is bound to; "" — the priority of sources (ADR 0006).
+	Source string
 	// AcceptRisk are the names (or "all") whose targets.live: confirm is accepted.
 	AcceptRisk []string
 	// DryRun builds the plan and changes nothing.
@@ -88,7 +92,13 @@ type UpgradeItem struct {
 	Reason string        `json:"reason"`
 	Status string        `json:"status"`
 	Error  *UpgradeError `json:"error"`
-	err    error
+	// FromSource is the source of the registry record ("" — installed not
+	// from a source); Source is the one To comes from (= FromSource when
+	// nothing is taken from a source). They differ when the upgrade moves the
+	// extension to another source.
+	FromSource string `json:"from_source"`
+	Source     string `json:"source"`
+	err        error
 }
 
 // Err is the error of a blocked or failed item, nil otherwise.
@@ -200,7 +210,11 @@ type upgradeCand struct {
 // apt/dnf: under lock/global it first builds the plan of every extension —
 // upgrade From → To, up-to-date, held, blocked:<reason> — and only then acts.
 //
-// The new version is looked up in the source the registry record names (Р8).
+// The new version is looked up by the priority of sources (ADR 0006,
+// upgradeLookup): only in Source (--source), only in the source a record is
+// bound to (source.pinned), else in the first source of sources.yaml that has
+// the extension. The record then names the source it came from; --source
+// binds it there.
 // An extension with nothing newer is up-to-date: no hook and no platform or
 // risk check (a targets.live: confirm one does not block --all). One with an
 // upgrade is checked against the host: a targets.live: confirm one needs
@@ -221,6 +235,8 @@ func (e *Engine) Upgrade(ctx context.Context, r UpgradeRequest) (*UpgradeReport,
 		return nil, cerr.New(cerr.ExitUsage, "usage.args", "upgrade: имена расширений и --all несовместимы")
 	case !r.All && len(r.Names) == 0:
 		return nil, cerr.New(cerr.ExitUsage, "usage.args", "upgrade: нужны имена расширений или --all")
+	case r.All && r.Source != "":
+		return nil, cerr.New(cerr.ExitUsage, "usage.args", "upgrade: --source только с именами расширений, не с --all")
 	}
 	for _, n := range r.Names {
 		if err := CheckExtName(n); err != nil {
@@ -251,6 +267,11 @@ func (e *Engine) Upgrade(ctx context.Context, r UpgradeRequest) (*UpgradeReport,
 	dirs, err := e.installSourceDirs()
 	if err != nil {
 		return nil, err
+	}
+	if r.Source != "" && !upgradeHasSource(dirs, r.Source) {
+		ce := cerr.New(cerr.ExitNotFound, "not_found.source", "источника %s нет в sources.yaml", r.Source)
+		ce.Details = map[string]any{"source": r.Source}
+		return nil, ce
 	}
 	host, err := resolve.DetectHost(e.L, e.Phase(), e.LookPath)
 	if err != nil {
@@ -366,7 +387,7 @@ func (e *Engine) upgradeItem(in *Installed, r UpgradeRequest, dirs []source.Sour
 	host resolve.Host) (*UpgradeItem, *upgradeCand, error) {
 	rec := in.Record
 	name, src := rec.Name, rec.Source.Name
-	it := &UpgradeItem{Name: name, From: rec.Version, To: rec.Version}
+	it := &UpgradeItem{Name: name, From: rec.Version, To: rec.Version, FromSource: src, Source: src}
 	if rec.Held {
 		if r.All {
 			it.Action, it.Reason, it.Status = ActionHeld, ReasonHeld, StatusHeld
@@ -375,30 +396,29 @@ func (e *Engine) upgradeItem(in *Installed, r UpgradeRequest, dirs []source.Sour
 		}
 		return it, nil, nil
 	}
-	d, ok := upgradeSource(dirs, src)
-	if !ok {
-		if r.All && src == "" {
+	if src == "" && r.Source == "" {
+		if r.All {
 			e.warn("upgrade.no_source", "%s: поставлено не из источника — пропущено", name)
 			it.Action, it.Reason, it.Status = ActionSkipped, ReasonNoSource, StatusSkipped
 			return it, nil, nil
 		}
 		ce := cerr.New(cerr.ExitSource, "source.missing",
-			"%s: источника %q из реестра нет в sources.yaml — обновлять неоткуда", name, src)
+			"%s: поставлено не из источника — обновлять неоткуда (укажите --source)", name)
 		ce.Details = map[string]any{"ext": name, "source": src}
 		it.block(ReasonSource, ce)
 		return it, nil, nil
 	}
-	en, err := catalog.Lookup([]source.SourceDir{d}, catalog.Ref{Source: src, Name: name}, e.Cream, e.Warn)
+	en, keep, err := e.upgradeLookup(in, r.Source, dirs)
 	if err != nil {
-		var ce *cerr.Error
-		if errors.As(err, &ce) && ce.Code == "not_found.extension" {
-			ce.Message += " (источник " + src + ")"
-		}
 		it.block(upgradeReason(err), err)
 		return it, nil, nil
 	}
+	if keep {
+		it.Action, it.Status = ActionUpToDate, StatusUnchanged
+		return it, nil, nil
+	}
 	m := en.Manifest
-	it.To = m.Version.String()
+	it.To, it.Source = m.Version.String(), en.Source.Source.Name
 	op, err := installDecide(in, en, false)
 	if err != nil {
 		it.block(upgradeReason(err), err)
@@ -410,7 +430,7 @@ func (e *Engine) upgradeItem(in *Installed, r UpgradeRequest, dirs []source.Sour
 	case rec.Status == state.StatusFailed || rec.Status == state.StatusFailedUpgrade:
 		it.Action = ActionRetry
 	default:
-		it.Action, it.Status = ActionUpToDate, StatusUnchanged
+		it.Action, it.Status, it.Source = ActionUpToDate, StatusUnchanged, src
 		return it, nil, nil
 	}
 	h := host
@@ -435,6 +455,73 @@ func (e *Engine) upgradeItem(in *Installed, r UpgradeRequest, dirs []source.Sour
 		}
 	}
 	return it, &upgradeCand{entry: en, prev: in, op: op}, nil
+}
+
+// upgradeLookup picks the entry upgrade compares with the installed version
+// (ADR 0006, Р2–Р3; was Р8 of ADR 0001 — only the source of the record):
+//   - only (--source S): the extension in S;
+//   - a record bound to its source (source.pinned): only that source; when it
+//     is gone from sources.yaml (an image after `cream source remove`) the
+//     extension stays as it is (keep) with an upgrade.source_gone warning;
+//   - otherwise the order of sources.yaml is the priority, like apt
+//     pin-priority: the first source that has the extension. Found in another
+//     source than the record's and not newer than installed — keep: no
+//     downgrade, no reinstall of the same version with another tree, and no
+//     look further (pip --extra-index-url «highest of all» is a dependency
+//     substitution). Nowhere and the source of the record is gone — 69
+//     source.missing.
+//
+// source.shadowed is not reported: in upgrade it is the rule, not news.
+func (e *Engine) upgradeLookup(in *Installed, only string, dirs []source.SourceDir) (en catalog.Entry, keep bool, err error) {
+	rec := in.Record
+	name, src := rec.Name, rec.Source.Name
+	if only == "" && rec.Source.Pinned {
+		if !upgradeHasSource(dirs, src) {
+			e.warn("upgrade.source_gone", "%s: источника привязки %s нет в sources.yaml — без изменений", name, src)
+			return catalog.Entry{}, true, nil
+		}
+		only = src
+	}
+	if only != "" {
+		en, err := catalog.Lookup(dirs, catalog.Ref{Source: only, Name: name}, e.Cream, e.Warn)
+		var ce *cerr.Error
+		if errors.As(err, &ce) && ce.Code == "not_found.extension" {
+			ce.Message += " (источник " + only + ")"
+		}
+		return en, false, err
+	}
+	w := &cerr.Warnings{}
+	en, err = catalog.Lookup(dirs, catalog.Ref{Name: name}, e.Cream, w)
+	for _, x := range w.List() {
+		if x.Code != "source.shadowed" && e.Warn != nil {
+			e.Warn.AddDetails(x.Code, x.Details, "%s", x.Message)
+		}
+	}
+	if err != nil {
+		if !upgradeHasSource(dirs, src) && cerr.CodeOf(err) == "not_found.extension" {
+			ce := cerr.New(cerr.ExitSource, "source.missing",
+				"%s: источника %q из реестра нет в sources.yaml, а в других источниках расширения нет — обновлять неоткуда",
+				name, src)
+			ce.Details = map[string]any{"ext": name, "source": src}
+			return catalog.Entry{}, false, ce
+		}
+		return catalog.Entry{}, false, err
+	}
+	if en.Source.Source.Name == src {
+		return en, false, nil
+	}
+	old, perr := semver.Parse(rec.Version)
+	if perr != nil {
+		return en, false, nil // installDecide reports the corrupt record
+	}
+	switch c := semver.Compare(en.Manifest.Version, old); {
+	case c > 0:
+		return en, false, nil
+	case c == 0 && en.Digest == rec.ExtDigest &&
+		(rec.Status == state.StatusFailed || rec.Status == state.StatusFailedUpgrade):
+		return en, false, nil // the same tree: the failed operation is retried
+	}
+	return catalog.Entry{}, true, nil
 }
 
 // upgradeReason is the reason of a blocked item by its error.
@@ -593,7 +680,8 @@ func (e *Engine) upgradeRun(ctx context.Context, r UpgradeRequest, layers []reso
 			continue
 		}
 		job := installJob{entry: c.entry, layer: layer, prev: c.prev, op: c.op, phase: phase, registry: recs}
-		res, err := e.installOne(ctx, job, installOpts{acceptRisk: true})
+		res, err := e.installOne(ctx, job, installOpts{acceptRisk: true,
+			pinned: map[string]bool{layer.Name: r.Source != ""}})
 		if res != nil {
 			rep.Extensions = append(rep.Extensions, *res)
 			recs = installReplace(recs, res.Record)
@@ -631,14 +719,7 @@ func upgradeFind(all []Installed, name string) (Installed, bool) {
 	return Installed{}, false
 }
 
-func upgradeSource(dirs []source.SourceDir, name string) (source.SourceDir, bool) {
-	if name == "" {
-		return source.SourceDir{}, false
-	}
-	for _, d := range dirs {
-		if d.Source.Name == name {
-			return d, true
-		}
-	}
-	return source.SourceDir{}, false
+// upgradeHasSource reports whether sources.yaml has the source called name.
+func upgradeHasSource(dirs []source.SourceDir, name string) bool {
+	return name != "" && slices.ContainsFunc(dirs, func(d source.SourceDir) bool { return d.Source.Name == name })
 }

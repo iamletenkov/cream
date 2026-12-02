@@ -48,6 +48,12 @@ type EnvInput struct {
 	// package scripts (it clears their environment otherwise).
 	ApkConfig string
 	Values    map[string]string
+	// SourceName, SourceDist and SourceToken are CREAM_SOURCE_NAME,
+	// CREAM_SOURCE_DIST and CREAM_SOURCE_TOKEN ("" — not set): the source of
+	// the extension, the base of its distribution and its key, given only to
+	// install and upgrade hooks of an extension from a source with a base or
+	// a key (ADR 0006, Р6). The caller masks SourceToken through Spec.Secrets.
+	SourceName, SourceDist, SourceToken string
 	// Build are the values of `scope: build` keys for this hook run only
 	// (ADR-0004, spec 2026-10-21 §10.9): config.BuildValues of the install or
 	// upgrade operation, never stored. They join Values in the environment; a
@@ -91,6 +97,9 @@ func BuildEnv(in EnvInput) []string {
 	optional("TMPDIR", in.TmpDir)
 	optional("IPKG_INSTROOT", in.InstRoot)
 	optional("APK_CONFIG", in.ApkConfig)
+	optional("CREAM_SOURCE_NAME", in.SourceName)
+	optional("CREAM_SOURCE_DIST", in.SourceDist)
+	optional("CREAM_SOURCE_TOKEN", in.SourceToken)
 	if in.LockFD > 0 {
 		mode := "shared"
 		if in.LockMode == "exclusive" {
