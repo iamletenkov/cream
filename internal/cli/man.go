@@ -137,6 +137,7 @@ var manFlags = map[string]map[string]string{
 		"path":    "add: catalog directory (absolute path); it is copied, not linked.",
 		"replace": "add: replace an existing source with different fields.",
 		"sync":    "add: synchronise at once; on failure the source is not saved.",
+		"first":   "add: put the source first \\(em the highest priority of install and upgrade; an existing one is moved up. Only the order of sources.yaml changes.",
 	},
 	"validate": {"catalog": "Catalog directory containing cream-catalog.yaml."},
 	"catalog":  {"out": "pack: output archive file."},

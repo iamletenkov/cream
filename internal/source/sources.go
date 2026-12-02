@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -69,12 +70,24 @@ func (f *File) Get(name string) (Source, bool) {
 	return Source{}, false
 }
 
-// Add adds s at the end (the lowest priority). The same fields again change
-// nothing (changed=false); other fields under an existing name are refused
-// (65 source.conflict) unless replace, which overwrites the entry in place.
-// Invalid fields are a usage error (64 usage.source); type git is 65
-// source.reserved.
-func (f *File) Add(s Source, replace bool) (changed bool, err error) {
+// AddOpts are the flags of `cream source add`.
+type AddOpts struct {
+	// Replace overwrites an existing entry with other fields (in place).
+	Replace bool
+	// First puts the source first — the highest priority (ADR 0006): a new
+	// one at the top, an existing one (same fields, or other ones with
+	// Replace) moved there. Only the order of entries changes: sources.yaml
+	// stays the schema of cream 1.5.
+	First bool
+}
+
+// Add adds s at the end (the lowest priority), or first with o.First. The
+// same fields again change nothing (changed=false) unless o.First moves the
+// entry up; other fields under an existing name are refused (65
+// source.conflict) unless o.Replace, which overwrites the entry in place (or
+// moves it first with o.First). Invalid fields are a usage error (64
+// usage.source); type git is 65 source.reserved.
+func (f *File) Add(s Source, o AddOpts) (changed bool, err error) {
 	s.SHA256 = strings.ToLower(s.SHA256)
 	if err := check(s); err != nil {
 		var r reservedError
@@ -83,22 +96,34 @@ func (f *File) Add(s Source, replace bool) (changed bool, err error) {
 		}
 		return false, cerr.Wrap(err, cerr.ExitUsage, "usage.source", "источник %q", s.Name)
 	}
-	for i, cur := range f.Sources {
-		if cur.Name != s.Name {
-			continue
-		}
-		if cur == s {
-			return false, nil
-		}
-		if !replace {
-			return false, cerr.New(cerr.ExitData, "source.conflict",
-				"источник %s уже есть с другими полями; заменить — --replace", s.Name)
-		}
-		f.Sources[i] = s
-		return true, nil
+	i := f.Position(s.Name) - 1
+	switch {
+	case i < 0:
+		f.Sources = append(f.Sources, s)
+		i, changed = len(f.Sources)-1, true
+	case f.Sources[i] == s:
+	case !o.Replace:
+		return false, cerr.New(cerr.ExitData, "source.conflict",
+			"источник %s уже есть с другими полями; заменить — --replace", s.Name)
+	default:
+		f.Sources[i], changed = s, true
 	}
-	f.Sources = append(f.Sources, s)
-	return true, nil
+	if o.First && i > 0 {
+		f.Sources = append([]Source{s}, slices.Delete(f.Sources, i, i+1)...)
+		changed = true
+	}
+	return changed, nil
+}
+
+// Position is the 1-based place of the source called name in sources.yaml
+// (1 — the highest priority), 0 when there is none.
+func (f *File) Position(name string) int {
+	for i, s := range f.Sources {
+		if s.Name == name {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // Remove deletes the source called name (66 not_found.source if absent).

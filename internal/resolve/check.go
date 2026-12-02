@@ -361,7 +361,7 @@ func (c *checker) source(args []string, w *cerr.Warnings) error {
 		return errSkip
 	}
 	f, pos, err := parseStepFlags(args[1:], map[string]bool{"archive": true, "sha256": true, "path": true},
-		map[string]bool{"sync": true, "replace": true})
+		map[string]bool{"sync": true, "replace": true, "first": true})
 	if err != nil {
 		return err
 	}

@@ -40,6 +40,10 @@ OPENWRT_ROOTFS_SHA256 ?= ece09113fd478d37bdb99b74452026eb942007b796dbedcf9e45b87
 # testdata/contract обязаны дать 68 platform.cream_version; сумма — тарбола linux_amd64.
 OLD_CREAM_VERSION ?= 1.1.4
 OLD_CREAM_SHA256  ?= 1e8ff8baaf4dc3366f3bd4462a15f8937220da8481b4fe53263799ada33302ca
+# Контракт sources.yaml (ADR 0006): фикстуры testdata/contract/sources-* читает
+# cream, на который агент откатывает назначение (последний выпуск до --first).
+OLD_SOURCES_CREAM_VERSION ?= 1.5.0
+OLD_SOURCES_CREAM_SHA256  ?= ede0685ecf19833530c8e7a3aafc183bdf2c4cba7e86db067447f3f080ea64b0
 LDFLAGS        := -s -w -X $(MODULE)/internal/version.Version=$(VERSION)
 
 UID := $(shell id -u)
@@ -103,8 +107,9 @@ ci: ## всё, что гоняет CI: lint + test + contract-old + build-all (�
 
 ci-unlocked: lint test contract-old build-all
 
-contract-old: cache ## фикстуры testdata/contract на старом релизном cream: отказ 68 по cream:, не по полю (ADR-0004)
+contract-old: cache ## фикстуры testdata/contract на старых cream: отказ 68 по cream: (ADR-0004), sources.yaml читается (ADR 0006)
 	DEBIAN_IMAGE=$(DEBIAN_IMAGE) sh scripts/contract-old.sh $(OLD_CREAM_VERSION) $(OLD_CREAM_SHA256) .cache
+	DEBIAN_IMAGE=$(DEBIAN_IMAGE) sh scripts/contract-old-sources.sh $(OLD_SOURCES_CREAM_VERSION) $(OLD_SOURCES_CREAM_SHA256) .cache
 
 deb: ## $(RELEASE_DIR)/cream_<v>_$(ARCH).deb (nfpm; ARCH=amd64|arm64, под замком)
 	$(HEAVY) $(MAKE) --no-print-directory deb-unlocked

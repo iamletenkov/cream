@@ -39,7 +39,7 @@ func (App) sourceCommands() []Command { return sourceCommandsWith(defaultCatalog
 // than add refuses add's flags (64 usage.flag).
 type sourceFlags struct {
 	archive, sha256, path string
-	replace, sync         bool
+	replace, sync, first  bool
 }
 
 func sourceCommandsWith(d catalogDeps) []Command {
@@ -47,8 +47,8 @@ func sourceCommandsWith(d catalogDeps) []Command {
 	return []Command{{
 		Name: "source",
 		Usage: "source add|remove|list|show|sync …  — источники каталогов (§9)\n" +
-			"  source add <name> --archive <https://…|file:///…> --sha256 <hex> [--replace] [--sync]\n" +
-			"  source add <name> --path DIR [--replace] [--sync]\n" +
+			"  source add <name> --archive <https://…|file:///…> --sha256 <hex> [--first] [--replace] [--sync]\n" +
+			"  source add <name> --path DIR [--first] [--replace] [--sync]\n" +
 			"  source remove <name>\n" +
 			"  source list\n" +
 			"  source show <name>\n" +
@@ -59,6 +59,7 @@ func sourceCommandsWith(d catalogDeps) []Command {
 			fs.StringVar(&f.path, "path", "", "add: каталог `DIR` (абсолютный путь)")
 			fs.BoolVar(&f.replace, "replace", false, "add: заменить источник с другими полями")
 			fs.BoolVar(&f.sync, "sync", false, "add: сразу синхронизировать; при сбое запись не сохраняется")
+			fs.BoolVar(&f.first, "first", false, "add: поставить источник первым — наивысший приоритет (существующий — переносится наверх)")
 			reserveFlags(fs, "git", "ref", "commit")
 		},
 		Run: func(ctx *Context, args []string) (any, error) { return runSource(ctx, d, f, args) },
@@ -75,7 +76,7 @@ func runSource(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 			name string
 			on   bool
 		}{{"archive", f.archive != ""}, {"sha256", f.sha256 != ""}, {"path", f.path != ""},
-			{"replace", f.replace}, {"sync", f.sync}}
+			{"replace", f.replace}, {"sync", f.sync}, {"first", f.first}}
 		for _, s := range set {
 			if s.on {
 				return nil, cerr.New(cerr.ExitUsage, "usage.flag", "source %s: флаг --%s только у source add", sub, s.name)
@@ -190,6 +191,8 @@ func sourceViews(ctx *Context, file *source.File) ([]sourceView, error) {
 type sourceAddResult struct {
 	Source  sourceView `json:"source"`
 	Changed bool       `json:"changed"`
+	// Position is the 1-based place in sources.yaml (1 — the highest priority).
+	Position int `json:"position"`
 }
 
 func (r sourceAddResult) WriteText(w io.Writer) error {
@@ -231,7 +234,7 @@ func sourceAdd(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 	if err != nil {
 		return nil, err
 	}
-	changed, err := file.Add(s, f.replace)
+	changed, err := file.Add(s, source.AddOpts{Replace: f.replace, First: f.first})
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +254,7 @@ func sourceAdd(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 	if err != nil {
 		return nil, err
 	}
-	return sourceAddResult{Source: views[0], Changed: changed}, nil
+	return sourceAddResult{Source: views[0], Changed: changed, Position: file.Position(s.Name)}, nil
 }
 
 // sourceRemoveResult is the result of `cream source remove` (golden: source-remove.json).

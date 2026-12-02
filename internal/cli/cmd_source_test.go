@@ -246,6 +246,59 @@ func TestSourceAdd(t *testing.T) {
 		}
 	})
 
+	t.Run("--first ставит источник первым", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		l := paths.Layout{Root: root}
+		cat := sourceCopyFixture(t, root, "catalog", "catalog")
+		other := sourceCopyFixture(t, root, "other", "catalog-next")
+		steps := []struct {
+			name        string
+			args        []string
+			wantChanged bool
+			wantPos     int
+			wantNames   string
+		}{
+			{"core без --first", []string{"add", "core", "--path", cat}, true, 1, "core"},
+			{"stvor без --first — в конец", []string{"add", "stvor", "--path", cat}, true, 2, "core,stvor"},
+			{"те же поля с --first — наверх", []string{"add", "stvor", "--path", cat, "--first"}, true, 1, "stvor,core"},
+			{"повтор с --first у первого — без изменений", []string{"add", "stvor", "--path", cat, "--first"}, false, 1,
+				"stvor,core"},
+			{"--replace без --first держит место", []string{"add", "core", "--path", other, "--replace"}, true, 2,
+				"stvor,core"},
+			{"--replace --first переносит наверх", []string{"add", "core", "--path", cat, "--replace", "--first"}, true, 1,
+				"core,stvor"},
+			{"новый с --first", []string{"add", "edge", "--path", other, "--first"}, true, 1, "edge,core,stvor"},
+		}
+		for _, st := range steps {
+			out := sourceRunCLI(t, d, cliIn{Root: root}, append([]string{"source", "--json"}, st.args...)...)
+			if out.Code != 0 {
+				t.Fatalf("%s: %+v", st.name, out)
+			}
+			var res struct {
+				Changed  bool `json:"changed"`
+				Position int  `json:"position"`
+			}
+			if err := json.Unmarshal(sourceParse(t, out).Result, &res); err != nil {
+				t.Fatal(err)
+			}
+			if res.Changed != st.wantChanged || res.Position != st.wantPos {
+				t.Errorf("%s: changed=%v position=%d, ждали %v %d", st.name, res.Changed, res.Position,
+					st.wantChanged, st.wantPos)
+			}
+			if got := strings.Join(sourceNames(t, l), ","); got != st.wantNames {
+				t.Errorf("%s: порядок %s, ждали %s", st.name, got, st.wantNames)
+			}
+		}
+		f, err := source.LoadFile(l.Sources(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := f.Get("core"); s.Path != cat {
+			t.Errorf("--replace --first не заменил поля: %+v", s)
+		}
+	})
+
 	t.Run("archive: sha256 не совпал — записи нет", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
@@ -293,6 +346,7 @@ func TestSourceAdd(t *testing.T) {
 			{"remove отсутствующего", []string{"remove", "nope"}, 66, "not_found.source"},
 			{"sync отсутствующего", []string{"sync", "nope"}, 66, "not_found.source"},
 			{"--replace у list", []string{"list", "--replace"}, 64, "usage.flag"},
+			{"--first у sync", []string{"sync", "--first"}, 64, "usage.flag"},
 		}
 		for _, tc := range tests {
 			args := append([]string{"source", "--json"}, tc.args...)
@@ -466,5 +520,37 @@ func TestSourcePrivateCacheLock(t *testing.T) {
 		if out := <-codes; out.Code != 0 {
 			t.Errorf("параллельный sync: %+v", out)
 		}
+	}
+}
+
+// sources.yaml после `source add … --first` — схема cream 1.5: меняется только
+// порядок записей, и файл побайтно совпадает с фикстурой
+// testdata/contract/sources-1.5, которую make contract-old читает настоящим
+// cream 1.5.0 (откат cream агентом не запирает источники, Р12).
+func TestSourceAddFirstContract(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	l := paths.Layout{Root: root}
+	const sum = "9f2c000000000000000000000000000000000000000000000000000000000001"
+	steps := [][]string{
+		{"source", "add", "core", "--path", "/usr/share/cream-catalogs/core-5.30.1"},
+		{"source", "add", "stvor", "--first", "--archive",
+			"https://portal.example/dist/cream-extensions/v5.33.0/cream-extensions-5.33.0.tar.gz", "--sha256", sum},
+	}
+	for _, args := range steps {
+		if out := sourceRunCLI(t, sourceTestDeps(), cliIn{Root: root}, args...); out.Code != 0 {
+			t.Fatalf("%v: %+v", args, out)
+		}
+	}
+	got, err := os.ReadFile(l.Sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join("..", "..", "testdata", "contract", "sources-1.5", "sources.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("sources.yaml:\n%s\nфикстура:\n%s", got, want)
 	}
 }

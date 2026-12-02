@@ -17,7 +17,8 @@
         "catalog_version": "1.0.0"
       }
     },
-    "changed": true
+    "changed": true,
+    "position": 1
   },
   "warnings": [
     {
