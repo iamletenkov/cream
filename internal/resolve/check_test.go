@@ -157,6 +157,10 @@ func TestCheckSteps(t *testing.T) {
 		// ADR 0006: --first меняет только порядок — шаг проверяется как обычный source add.
 		{"source-add-first", []string{"source add e --first --archive https://x/e.tar.gz --sha256 " +
 			strings.Repeat("a", 64) + " --sync"}, []string{"ok"}, nil},
+		// ADR 0006 Р12: база и ключ источника — вне sources.yaml; шаг тот же source add.
+		{"source-add-auth", []string{"source add e --first --archive https://x/e.tar.gz --sha256 " +
+			strings.Repeat("a", 64) + " --dist https://x/dist --auth-file /run/secrets/k --sync",
+			"source add f --path /srv/f --auth-stdin < /run/secrets/k"}, []string{"ok", "skipped"}, nil},
 		{"nonstandard-no-cascade", []string{"install base-lib; true", "install app"}, []string{"skipped", "ok"}, nil},
 		{"unsupported", []string{"set app MODE=slow"}, []string{"skipped"}, nil},
 		{"empty", []string{"   "}, []string{"usage.step"}, []int{64}},

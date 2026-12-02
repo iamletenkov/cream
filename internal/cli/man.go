@@ -138,6 +138,13 @@ var manFlags = map[string]map[string]string{
 		"replace": "add: replace an existing source with different fields.",
 		"sync":    "add: synchronise at once; on failure the source is not saved.",
 		"first":   "add: put the source first \\(em the highest priority of install and upgrade; an existing one is moved up. Only the order of sources.yaml changes.",
+		"dist": "add: base \\fIURL\\fR of the source's distribution (https://, no credentials), given to " +
+			"install/upgrade hooks; kept in auth.d/\\fINAME\\fR.yaml next to sources.yaml (0600), not in sources.yaml.",
+		"auth-file": "add: absolute \\fIPATH\\fR of the source's key file, read at every https download " +
+			"(one line, at most 4 KiB); sent as Authorization: Bearer to the archive host only. " +
+			"The path is kept in auth.d, never the key.",
+		"auth-stdin": "add: the source's key as one line on stdin, kept in auth.d/\\fINAME\\fR.yaml (0600). " +
+			"Exclusive with \\fB\\-\\-auth\\-file\\fR; a key is never an argument.",
 	},
 	"validate": {"catalog": "Catalog directory containing cream-catalog.yaml."},
 	"catalog":  {"out": "pack: output archive file."},

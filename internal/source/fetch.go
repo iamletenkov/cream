@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/iamletenkov/cream/internal/cerr"
@@ -26,8 +27,13 @@ const bodyIdleTimeout = 60 * time.Second
 
 // Fetcher downloads url into w, refusing more than limit bytes. Errors are
 // *cerr.Error with exit 69: source.fetch, source.redirect, source.too_large.
+//
+// key (nil — none) is called only when an https request is about to go out
+// (Р13: file:// never reads the key); its error is returned as is. A
+// non-empty key is sent as `Authorization: Bearer` to the host of url only
+// (scheme, host and port): a redirect to another host goes without it (Р5).
 type Fetcher interface {
-	Fetch(ctx context.Context, url string, w io.Writer, limit int64) error
+	Fetch(ctx context.Context, url string, w io.Writer, limit int64, key KeyFunc) error
 }
 
 type httpFetcher struct {
@@ -62,6 +68,10 @@ type redirectError struct{ msg string }
 
 func (e *redirectError) Error() string { return e.msg }
 
+// checkRedirect allows https→https only, at most maxRedirects times. The
+// client has already copied the headers of the first request into req: the
+// key goes on only to the same scheme, host and port (Go itself would pass
+// it to the same hostname on another port and to subdomains).
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
 		return &redirectError{msg: fmt.Sprintf("перенаправление на %s: разрешено только https", req.URL.Redacted())}
@@ -69,10 +79,28 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > maxRedirects {
 		return &redirectError{msg: fmt.Sprintf("больше %d перенаправлений", maxRedirects)}
 	}
+	if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
+		req.Header.Del("Authorization")
+	}
 	return nil
 }
 
-func (f *httpFetcher) Fetch(ctx context.Context, rawURL string, w io.Writer, limit int64) error {
+// sameOrigin compares scheme, host and port (the default port spelled or not).
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && originPort(a) == originPort(b)
+}
+
+func originPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func (f *httpFetcher) Fetch(ctx context.Context, rawURL string, w io.Writer, limit int64, key KeyFunc) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return cerr.Wrap(err, cerr.ExitSource, "source.fetch", "загрузка")
@@ -93,6 +121,15 @@ func (f *httpFetcher) Fetch(ctx context.Context, rawURL string, w io.Writer, lim
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), http.NoBody)
 	if err != nil {
 		return cerr.Wrap(err, cerr.ExitSource, "source.fetch", "загрузка %s", shown)
+	}
+	if key != nil {
+		k, err := key()
+		if err != nil {
+			return err
+		}
+		if k != "" {
+			req.Header.Set("Authorization", "Bearer "+k)
+		}
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {

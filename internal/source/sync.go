@@ -33,6 +33,9 @@ type Syncer struct {
 	Fetch    Fetcher
 	Validate func(dir string) (catalogVersion string, err error)
 	Now      func() time.Time
+	// Auth returns the base and key of a source (auth.d, Р12); nil — none.
+	// It is called only when an https download is about to go out (Р13).
+	Auth func(name string) (Auth, error)
 
 	// writeLock writes sources.lock; nil is fsx.WriteAtomic (tests fail it).
 	writeLock func(path string, data []byte, perm fs.FileMode) error
@@ -135,7 +138,7 @@ func (s *Syncer) fetchArchive(ctx context.Context, src Source, staging, tree str
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
-	if err := s.Fetch.Fetch(ctx, src.URL, io.MultiWriter(f, h), MaxArchiveSize); err != nil {
+	if err := s.Fetch.Fetch(ctx, src.URL, io.MultiWriter(f, h), MaxArchiveSize, s.key(src.Name)); err != nil {
 		var ce *cerr.Error
 		if errors.As(err, &ce) {
 			return "", err
@@ -156,6 +159,21 @@ func (s *Syncer) fetchArchive(ctx context.Context, src Source, staging, tree str
 		return "", cerr.Wrap(err, cerr.ExitSource, "source.bad_archive", "источник %s", src.Name)
 	}
 	return "sha256:" + got, nil
+}
+
+// key reads the key of the source called name lazily: the fetcher calls it
+// only for https.
+func (s *Syncer) key(name string) KeyFunc {
+	return func() (string, error) {
+		if s.Auth == nil {
+			return "", nil
+		}
+		a, err := s.Auth(name)
+		if err != nil {
+			return "", err
+		}
+		return a.Key()
+	}
 }
 
 func copyPath(src Source, tree string) (string, error) {

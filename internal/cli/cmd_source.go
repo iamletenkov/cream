@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"text/tabwriter"
@@ -38,8 +40,8 @@ func (App) sourceCommands() []Command { return sourceCommandsWith(defaultCatalog
 // sourceFlags are the flags of every `source` subcommand; a subcommand other
 // than add refuses add's flags (64 usage.flag).
 type sourceFlags struct {
-	archive, sha256, path string
-	replace, sync, first  bool
+	archive, sha256, path, dist, authFile string
+	replace, sync, first, authStdin       bool
 }
 
 func sourceCommandsWith(d catalogDeps) []Command {
@@ -48,7 +50,8 @@ func sourceCommandsWith(d catalogDeps) []Command {
 		Name: "source",
 		Usage: "source add|remove|list|show|sync …  — источники каталогов (§9)\n" +
 			"  source add <name> --archive <https://…|file:///…> --sha256 <hex> [--first] [--replace] [--sync]\n" +
-			"  source add <name> --path DIR [--first] [--replace] [--sync]\n" +
+			"      [--dist https://…] [--auth-file PATH | --auth-stdin]\n" +
+			"  source add <name> --path DIR [--first] [--replace] [--sync] [--dist …] [--auth-file PATH | --auth-stdin]\n" +
 			"  source remove <name>\n" +
 			"  source list\n" +
 			"  source show <name>\n" +
@@ -60,6 +63,9 @@ func sourceCommandsWith(d catalogDeps) []Command {
 			fs.BoolVar(&f.replace, "replace", false, "add: заменить источник с другими полями")
 			fs.BoolVar(&f.sync, "sync", false, "add: сразу синхронизировать; при сбое запись не сохраняется")
 			fs.BoolVar(&f.first, "first", false, "add: поставить источник первым — наивысший приоритет (существующий — переносится наверх)")
+			fs.StringVar(&f.dist, "dist", "", "add: база раздачи источника `URL` (https://, без учётных данных) — для хуков")
+			fs.StringVar(&f.authFile, "auth-file", "", "add: файл ключа источника `PATH` (абсолютный; читается при каждой https-загрузке)")
+			fs.BoolVar(&f.authStdin, "auth-stdin", false, "add: ключ источника — одна строка со stdin (хранится в auth.d, 0600)")
 			reserveFlags(fs, "git", "ref", "commit")
 		},
 		Run: func(ctx *Context, args []string) (any, error) { return runSource(ctx, d, f, args) },
@@ -76,7 +82,8 @@ func runSource(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 			name string
 			on   bool
 		}{{"archive", f.archive != ""}, {"sha256", f.sha256 != ""}, {"path", f.path != ""},
-			{"replace", f.replace}, {"sync", f.sync}, {"first", f.first}}
+			{"replace", f.replace}, {"sync", f.sync}, {"first", f.first}, {"dist", f.dist != ""},
+			{"auth-file", f.authFile != ""}, {"auth-stdin", f.authStdin}}
 		for _, s := range set {
 			if s.on {
 				return nil, cerr.New(cerr.ExitUsage, "usage.flag", "source %s: флаг --%s только у source add", sub, s.name)
@@ -127,16 +134,29 @@ func sourceLock(ctx *Context, what string) (release func(), err error) {
 	return h.Release, nil
 }
 
-// sourceLoad reads sources.yaml; on the real root as root the file must be
+// sourceCheckPerm: on the real root as root sources.yaml and auth.d must be
 // root-owned and not writable by others (§13).
+func sourceCheckPerm(ctx *Context) bool { return ctx.Layout.NeedsRoot() && ctx.App.Euid() == 0 }
+
+// sourceLoad reads sources.yaml (sourceCheckPerm).
 func sourceLoad(ctx *Context) (*source.File, error) {
-	return source.LoadFile(ctx.Layout.Sources(), ctx.Layout.NeedsRoot() && ctx.App.Euid() == 0)
+	return source.LoadFile(ctx.Layout.Sources(), sourceCheckPerm(ctx))
+}
+
+// sourceAuth reads auth.d/<name>.yaml of the source (Р12).
+func sourceAuth(ctx *Context, name string) (source.Auth, error) {
+	return source.LoadAuth(ctx.Layout.Sources(), name, sourceCheckPerm(ctx))
 }
 
 // sourceSyncer is the syncer of this invocation: the catalog is validated
 // against d.cream, its warnings (catalog.cream_newer, Р22) go to the envelope.
-func sourceSyncer(ctx *Context, d catalogDeps) *source.Syncer {
-	return &source.Syncer{Layout: ctx.Layout, Fetch: d.fetch, Now: ctx.App.Now,
+// auth gives the base and key of a source (nil — read from auth.d); it is
+// called only for an https download (Р13).
+func sourceSyncer(ctx *Context, d catalogDeps, auth func(string) (source.Auth, error)) *source.Syncer {
+	if auth == nil {
+		auth = func(name string) (source.Auth, error) { return sourceAuth(ctx, name) }
+	}
+	return &source.Syncer{Layout: ctx.Layout, Fetch: d.fetch, Now: ctx.App.Now, Auth: auth,
 		Validate: func(dir string) (string, error) {
 			r, err := catalog.Validate(dir, d.cream)
 			for _, w := range r.Warnings {
@@ -147,20 +167,27 @@ func sourceSyncer(ctx *Context, d catalogDeps) *source.Syncer {
 }
 
 // sourceView is one source in the results of source add/list/show: the
-// sources.yaml entry, whether its cache exists and its sources.lock entry.
+// sources.yaml entry, the base of its distribution and the kind of its key
+// (auth.d, Р12; never the value — Р4), whether its cache exists and its
+// sources.lock entry.
 type sourceView struct {
-	Name   string            `json:"name"`
-	Type   string            `json:"type"`
-	URL    string            `json:"url,omitempty"`
-	SHA256 string            `json:"sha256,omitempty"`
-	Path   string            `json:"path,omitempty"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	URL    string `json:"url,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Dist   string `json:"dist,omitempty"`
+	// Auth is "file:<path>", "stored", "unreadable" (auth.d exists, the
+	// caller may not read it) or absent.
+	Auth   string            `json:"auth,omitempty"`
 	Synced bool              `json:"synced"`
 	Lock   *source.LockEntry `json:"lock"`
 }
 
-func newSourceView(d source.SourceDir) sourceView {
+func newSourceView(d source.SourceDir, a source.Auth) sourceView {
 	s := d.Source
-	return sourceView{Name: s.Name, Type: s.Type, URL: s.URL, SHA256: s.SHA256, Path: s.Path, Synced: d.Synced, Lock: d.Lock}
+	return sourceView{Name: s.Name, Type: s.Type, URL: s.URL, SHA256: s.SHA256, Path: s.Path, Dist: a.Dist,
+		Auth: a.Kind(), Synced: d.Synced, Lock: d.Lock}
 }
 
 func (v sourceView) origin() string {
@@ -182,7 +209,16 @@ func sourceViews(ctx *Context, file *source.File) ([]sourceView, error) {
 	}
 	out := make([]sourceView, 0, len(dirs))
 	for _, d := range dirs {
-		out = append(out, newSourceView(d))
+		a, err := sourceAuth(ctx, d.Source.Name)
+		unreadable := errors.Is(err, fs.ErrPermission) && ctx.App.Euid() != 0
+		if err != nil && !unreadable {
+			return nil, err
+		}
+		v := newSourceView(d, a)
+		if unreadable {
+			v.Auth = "unreadable"
+		}
+		out = append(out, v)
 	}
 	return out, nil
 }
@@ -225,6 +261,10 @@ func sourceAdd(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 	default:
 		return nil, ctx.Usagef("source add: нужен тип источника: --archive URL --sha256 HEX или --path DIR")
 	}
+	given, err := sourceAddAuthFlags(ctx, f, s.Name)
+	if err != nil {
+		return nil, err
+	}
 	release, err := sourceLock(ctx, "source add")
 	if err != nil {
 		return nil, err
@@ -234,14 +274,33 @@ func sourceAdd(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 	if err != nil {
 		return nil, err
 	}
+	exists := file.Position(s.Name) > 0
 	changed, err := file.Add(s, source.AddOpts{Replace: f.replace, First: f.first})
 	if err != nil {
 		return nil, err
 	}
 	s, _ = file.Get(s.Name)
+	prev, err := sourceAuth(ctx, s.Name)
+	if err != nil {
+		return nil, err
+	}
+	next := sourceAddAuth(prev, exists, f, given)
+	if exists && !f.replace && next != prev {
+		return nil, cerr.New(cerr.ExitData, "source.conflict",
+			"источник %s уже есть с другими базой или ключом; заменить — --replace", s.Name)
+	}
+	authChanged := next != prev
 	if f.sync {
-		// Синхронизация до записи: при её сбое sources.yaml не меняется (§9.1).
-		if _, err := sourceSyncer(ctx, d).Sync(ctx.Ctx, s); err != nil {
+		// Синхронизация до записи: при её сбое sources.yaml и auth.d не меняются (§9.1).
+		pending := func(string) (source.Auth, error) { return next, nil }
+		if _, err := sourceSyncer(ctx, d, pending).Sync(ctx.Ctx, s); err != nil {
+			return nil, err
+		}
+	}
+	// auth.d — до sources.yaml: сбой между ними оставляет ключ без новой записи,
+	// а не запись без ключа.
+	if authChanged {
+		if err := source.SaveAuth(ctx.Layout.Sources(), s.Name, next); err != nil {
 			return nil, err
 		}
 	}
@@ -250,11 +309,67 @@ func sourceAdd(ctx *Context, d catalogDeps, f sourceFlags, args []string) (any, 
 			return nil, err
 		}
 	}
+	changed = changed || authChanged
 	views, err := sourceViews(ctx, &source.File{Sources: []source.Source{s}})
 	if err != nil {
 		return nil, err
 	}
 	return sourceAddResult{Source: views[0], Changed: changed, Position: file.Position(s.Name)}, nil
+}
+
+// sourceAddAuthFlags checks --dist, --auth-file and --auth-stdin (Р4, Р5)
+// and returns them as an Auth; the key never comes as an argument.
+func sourceAddAuthFlags(ctx *Context, f sourceFlags, name string) (source.Auth, error) {
+	var a source.Auth
+	if f.authFile != "" && f.authStdin {
+		return a, ctx.Usagef("source add: --auth-file и --auth-stdin несовместимы")
+	}
+	if f.dist != "" {
+		d, err := source.CheckDist(f.dist)
+		if err != nil {
+			return a, cerr.New(cerr.ExitUsage, "usage.source", "source add %s: %v", name, err)
+		}
+		a.Dist = d
+	}
+	if f.authFile != "" {
+		if !filepath.IsAbs(f.authFile) {
+			return a, cerr.New(cerr.ExitUsage, "usage.source", "source add %s: --auth-file — нужен абсолютный путь", name)
+		}
+		a.AuthFile = filepath.Clean(f.authFile)
+	}
+	if f.authStdin {
+		var data []byte
+		if ctx.App.Stdin != nil {
+			var err error
+			data, err = io.ReadAll(io.LimitReader(ctx.App.Stdin, source.MaxKeySize+1))
+			if err != nil {
+				return a, cerr.Wrap(err, cerr.ExitState, cerr.CodeIOStdin, "source add %s --auth-stdin: чтение stdin", name)
+			}
+		}
+		k, err := source.ParseKey(data)
+		if err != nil {
+			return a, cerr.New(cerr.ExitData, "source.auth_invalid", "source add %s --auth-stdin: %v", name, err)
+		}
+		a.Token = k
+	}
+	return a, nil
+}
+
+// sourceAddAuth is the base and key the source has after `source add`: a
+// new source — only the flags; an existing one keeps what the flags do not
+// set (--replace without --auth-* keeps the key, Р4).
+func sourceAddAuth(prev source.Auth, exists bool, f sourceFlags, given source.Auth) source.Auth {
+	next := prev
+	if !exists {
+		next = source.Auth{}
+	}
+	if f.dist != "" {
+		next.Dist = given.Dist
+	}
+	if f.authFile != "" || f.authStdin {
+		next.AuthFile, next.Token = given.AuthFile, given.Token
+	}
+	return next
 }
 
 // sourceRemoveResult is the result of `cream source remove` (golden: source-remove.json).
@@ -290,6 +405,9 @@ func sourceRemove(ctx *Context, args []string) (any, error) {
 		return nil, err
 	}
 	if err := source.Forget(ctx.Layout, args[0]); err != nil {
+		return nil, err
+	}
+	if err := source.RemoveAuth(ctx.Layout.Sources(), args[0]); err != nil {
 		return nil, err
 	}
 	return sourceRemoveResult{Name: args[0], Removed: true}, nil
@@ -343,6 +461,12 @@ func (r sourceShowResult) WriteText(w io.Writer) error {
 	}
 	if s.Path != "" {
 		lines = append(lines, "path: "+s.Path)
+	}
+	if s.Dist != "" {
+		lines = append(lines, "dist: "+s.Dist)
+	}
+	if s.Auth != "" {
+		lines = append(lines, "auth: "+s.Auth)
 	}
 	lines = append(lines, fmt.Sprintf("synced: %t", s.Synced))
 	if s.Lock != nil {
@@ -417,7 +541,7 @@ func sourceSync(ctx *Context, d catalogDeps, args []string) (any, error) {
 			todo = append(todo, s)
 		}
 	}
-	syncer := sourceSyncer(ctx, d)
+	syncer := sourceSyncer(ctx, d, nil)
 	res := sourceSyncResult{Synced: []source.LockEntry{}}
 	var first error
 	failed := []string{}
